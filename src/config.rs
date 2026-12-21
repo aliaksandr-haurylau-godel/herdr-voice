@@ -109,6 +109,10 @@ pub struct Rewrite {
     /// model that reasons by default answers at once. `true`, the default,
     /// sends no such field and the server decides.
     pub thinking: bool,
+    /// Whether delivered text that no rewrite engine produced gets the
+    /// deterministic sentence-case pass (`rewrite::case`). Text an engine
+    /// returned is never changed by it.
+    pub sentence_case: bool,
 }
 
 impl Default for Stt {
@@ -146,6 +150,7 @@ impl Default for Rewrite {
             command: Vec::new(),
             skip_if_plain: true,
             thinking: true,
+            sentence_case: true,
         }
     }
 }
@@ -455,6 +460,7 @@ mod tests {
         assert_eq!(defaults.stt.http_model, "");
         assert_eq!(defaults.rewrite.engine, "agent");
         assert_eq!(defaults.rewrite.agent, "auto");
+        assert!(defaults.rewrite.sentence_case);
     }
 
     #[test]
@@ -472,6 +478,25 @@ mod tests {
         assert!(config.rewrite.command.is_empty());
         assert!(config.rewrite.skip_if_plain);
         assert!(config.rewrite.thinking);
+        assert!(config.rewrite.sentence_case);
+    }
+
+    #[test]
+    fn sentence_case_is_on_by_default_and_can_be_switched_off() {
+        assert!(Rewrite::default().sentence_case);
+        let directory = scratch("sentence-case-off");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[rewrite]\nsentence_case = false\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(!loaded.config.rewrite.sentence_case);
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
     }
 
     #[test]
