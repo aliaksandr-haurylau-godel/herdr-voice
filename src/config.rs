@@ -24,6 +24,7 @@ pub struct Config {
     pub rewrite: Rewrite,
     pub ui: Ui,
     pub delivery: Delivery,
+    pub preview: Preview,
     pub context: Context,
     pub ptt: Ptt,
     pub record: Record,
@@ -251,6 +252,52 @@ pub struct Delivery {
     pub submit: bool,
 }
 
+/// The live preview: while a key is held, the uncommitted tail of the
+/// recording is re-transcribed through the `[stt] engine = "http"` endpoint
+/// every `poll_ms` and the text is shown in the input box.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct Preview {
+    /// Whether a hold polls at all. Off by default: a preview sends requests
+    /// to the recognition endpoint while somebody is still speaking.
+    pub enabled: bool,
+    /// How often the uncommitted tail is sent, in milliseconds. Read through
+    /// `load`, which raises anything under `MIN_POLL_MS` to it.
+    pub poll_ms: u64,
+    /// How much uncommitted audio past the last commit one request carries
+    /// before the window is trimmed, in milliseconds: once the uncommitted
+    /// audio exceeds this, the request carries the last `tail_ms + overlap_ms`
+    /// of it instead, and never more than `tail_ms + overlap_ms` back from the
+    /// live edge. Read through `load`, which raises anything under
+    /// `MIN_TAIL_MS` to it.
+    pub tail_ms: u64,
+    /// How much audio before the last commit a request re-sends with the
+    /// tail, so a word split across the commit point is heard in context, in
+    /// milliseconds.
+    pub overlap_ms: u64,
+}
+
+impl Preview {
+    /// The shortest interval between two preview requests. A zero interval
+    /// would be a loop with no wait in it, and ten requests a second is
+    /// already more than the endpoint needs.
+    pub(crate) const MIN_POLL_MS: u64 = 100;
+    /// The shortest tail worth sending: less than a second of audio is what
+    /// polling waits for before the first request.
+    pub(crate) const MIN_TAIL_MS: u64 = 1_000;
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            poll_ms: 750,
+            tail_ms: 10_000,
+            overlap_ms: 1_000,
+        }
+    }
+}
+
 /// What the plugin keeps of a take's words. Off, because a transcript is what
 /// somebody said in their own room and keeping it is their decision, not the
 /// plugin's.
@@ -389,6 +436,8 @@ pub fn load(directory: Option<&Path>) -> Loaded {
                     .stt
                     .command_timeout_seconds
                     .max(Stt::MIN_COMMAND_TIMEOUT_SECONDS);
+                config.preview.poll_ms = config.preview.poll_ms.max(Preview::MIN_POLL_MS);
+                config.preview.tail_ms = config.preview.tail_ms.max(Preview::MIN_TAIL_MS);
                 Loaded {
                     config,
                     source: Source::File(path),
@@ -834,6 +883,61 @@ mod tests {
     }
 
     #[test]
+    fn the_preview_defaults_are_off_and_the_documented_intervals() {
+        let preview = Preview::default();
+        assert!(!preview.enabled);
+        assert_eq!(preview.poll_ms, 750);
+        assert_eq!(preview.tail_ms, 10_000);
+        assert_eq!(preview.overlap_ms, 1_000);
+        assert_eq!(Config::default().preview, preview);
+    }
+
+    #[test]
+    fn a_partial_preview_table_keeps_the_other_defaults() {
+        let directory = scratch("preview-partial");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[preview]\nenabled = true\npoll_ms = 500\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(loaded.config.preview.enabled);
+        assert_eq!(loaded.config.preview.poll_ms, 500);
+        assert_eq!(loaded.config.preview.tail_ms, 10_000);
+        assert_eq!(loaded.config.preview.overlap_ms, 1_000);
+        assert!(matches!(loaded.source, Source::File(_)));
+    }
+
+    #[test]
+    fn preview_intervals_under_their_floors_are_raised_rather_than_obeyed() {
+        let directory = scratch("preview-floors");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[preview]\npoll_ms = 0\ntail_ms = 5\noverlap_ms = 0\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert_eq!(loaded.config.preview.poll_ms, Preview::MIN_POLL_MS);
+        assert_eq!(Preview::MIN_POLL_MS, 100);
+        assert_eq!(loaded.config.preview.tail_ms, Preview::MIN_TAIL_MS);
+        assert_eq!(Preview::MIN_TAIL_MS, 1_000);
+        assert_eq!(
+            loaded.config.preview.overlap_ms, 0,
+            "zero overlap is a valid choice, not a floor case"
+        );
+        std::fs::write(
+            directory.join("config.toml"),
+            "[preview]\npoll_ms = 300\ntail_ms = 4_000\noverlap_ms = 250\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert_eq!(loaded.config.preview.poll_ms, 300);
+        assert_eq!(loaded.config.preview.tail_ms, 4_000);
+        assert_eq!(loaded.config.preview.overlap_ms, 250);
+        assert!(matches!(loaded.source, Source::File(_)));
+    }
+
+    #[test]
     fn the_style_key_takes_its_three_values_and_refuses_any_other() {
         for (text, style) in [
             ("auto", Style::Auto),
@@ -867,7 +971,7 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            ["audio", "context", "delivery", "ptt", "record", "rewrite", "stt", "ui"]
+            ["audio", "context", "delivery", "preview", "ptt", "record", "rewrite", "stt", "ui"]
         );
         assert_eq!(table["audio"]["silence_db"].as_float(), Some(-60.0));
         assert_eq!(table["stt"]["engine"].as_str(), Some("command"));

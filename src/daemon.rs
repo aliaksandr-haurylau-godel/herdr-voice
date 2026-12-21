@@ -115,6 +115,12 @@ pub struct Runtime {
     /// is available. Resolved once, the same reason `recognition` is
     /// (`tasks/36/DESIGN_36.md`, section 1).
     pub rewrite: crate::rewrite::Resolution,
+    /// The live preview's resolved side: keys, engine, clock, display slot and
+    /// journal handle.
+    pub preview: crate::preview::Runtime,
+    /// The preview poller of the hold that is recording, when preview is on
+    /// and a hold is live. Stopped and joined before the take is stopped.
+    pub poller: std::sync::Mutex<Option<crate::preview::poller::Poller>>,
     /// `[rewrite] skip_if_plain`, read once with the rest of the
     /// configuration.
     pub skip_if_plain: bool,
@@ -313,6 +319,9 @@ pub fn plan_reload(running: &config::Config, loaded: &config::Config) -> ReloadP
     }
     if running.delivery != loaded.delivery {
         restart.push("delivery");
+    }
+    if running.preview != loaded.preview {
+        restart.push("preview");
     }
     if running.context != loaded.context {
         restart.push("context");
@@ -607,19 +616,25 @@ fn ptt(
     }
     match recorder.start(pane, cwd, agent, tab) {
         Started::Began => {
-            {
+            let live = {
                 let mut state = hold_of(runtime);
                 // Promoted, not rebuilt: the stamps the repeats that arrived
                 // while the device was opening left behind are this hold's, and
                 // the deadline is measured from them.
                 let claimed = std::mem::take(&mut *state);
-                *state = match claimed {
-                    crate::ptt::HoldState::Opening(hold) => crate::ptt::HoldState::Live(hold),
+                match claimed {
+                    crate::ptt::HoldState::Opening(hold) => {
+                        *state = crate::ptt::HoldState::Live(hold);
+                        true
+                    }
                     // The daemon stopped while the device was opening and took
                     // the hold; there is nothing left to promote.
-                    other => other,
-                };
-            }
+                    other => {
+                        *state = other;
+                        false
+                    }
+                }
+            };
             publish(
                 runtime,
                 Activity::Recording {
@@ -628,6 +643,9 @@ fn ptt(
                     since: now,
                 },
             );
+            if live {
+                start_preview(recorder, runtime);
+            }
             runtime.clock.wake();
             Reply::Ok(format!("holding for {pane}"))
         }
@@ -713,10 +731,13 @@ fn finish_on_shutdown(recorder: &Recorder, runtime: &Runtime) {
     let Some(hold) = take_hold(runtime) else {
         return;
     };
+    let poller = request_preview_stop(runtime);
+    let stopped = recorder.stop();
+    join_preview(runtime, poller);
     // Abandoned is one of the ways a take ends, and the drawing thread is
     // joined after this: its last look must not find a take still running.
     publish(runtime, Activity::Idle);
-    match recorder.stop() {
+    match stopped {
         Ok(take) => runtime.journal.write(&kept_on_shutdown_line(
             &hold.target,
             &take.path.display().to_string(),
@@ -773,6 +794,56 @@ fn finish_ending(runtime: &Runtime) {
     }
 }
 
+/// Starts the live preview's poller for the hold that just went live. Nothing
+/// happens when preview is off or the configured engine cannot provide it.
+fn start_preview(recorder: &Recorder, runtime: &Runtime) {
+    if !runtime.preview.wanted() {
+        return;
+    }
+    let Some(snapshot) = recorder.snapshot() else {
+        return;
+    };
+    let Some(poller) = runtime.preview.begin(snapshot) else {
+        return;
+    };
+    let previous = runtime
+        .poller
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(poller);
+    drop(previous);
+}
+
+/// Asks the take's preview poller to stop, if one is running, and hands its
+/// handle back for `join_preview`. Called before the recorder is stopped, so
+/// the take ends at the key's release and no request starts on a take that is
+/// ending.
+fn request_preview_stop(runtime: &Runtime) -> Option<crate::preview::poller::Poller> {
+    let mut held = runtime
+        .poller
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(poller) = held.as_ref() {
+        poller.request_stop();
+    }
+    held.take()
+}
+
+/// Waits for the poller's thread after the recorder is stopped and before the
+/// take is transcribed: at most the bound on the request in flight, whose
+/// answer is dropped.
+fn join_preview(runtime: &Runtime, poller: Option<crate::preview::poller::Poller>) {
+    let Some(mut poller) = poller else {
+        return;
+    };
+    if let Err(why) = poller.join() {
+        runtime
+            .preview
+            .journal
+            .write(&preview_thread_failed_line(&why));
+    }
+}
+
 /// A hold that was released: stop the recording and run the take through the
 /// pipeline the toggle already runs.
 ///
@@ -782,7 +853,13 @@ fn finish_ending(runtime: &Runtime) {
 /// reason the hold ended: the release line is already written, and this adds
 /// the failure beside it.
 fn end_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::ptt::Hold) {
-    match recorder.stop() {
+    // The stop is asked for before the recorder stops, so the take ends where
+    // the key came up and not where a slow preview request came back; the
+    // join comes after the recorder has stopped and before transcription.
+    let poller = request_preview_stop(runtime);
+    let stopped = recorder.stop();
+    join_preview(runtime, poller);
+    match stopped {
         Ok(take) => {
             publish(
                 runtime,
@@ -824,10 +901,13 @@ fn end_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::ptt::Hold) {
 /// itself — a lost device, or a level under the floor — it removes the file
 /// before returning the error.
 fn discard_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::ptt::Hold, held_ms: u64) {
+    let poller = request_preview_stop(runtime);
+    let stopped = recorder.stop();
+    join_preview(runtime, poller);
     // A tap is a take that ended; the indicator has to stop saying otherwise
     // whichever way the recorder answers.
     publish(runtime, Activity::Idle);
-    match recorder.stop() {
+    match stopped {
         Ok(take) => {
             let _ = std::fs::remove_file(&take.path);
             // The journal line was written by the caller; this is the part the
@@ -1470,6 +1550,20 @@ fn shutdown_lost_line(target: &str, why: &str) -> String {
     )
 }
 
+/// Written once per take when a preview request failed or exceeded its bound.
+/// The display keeps its last text and the take goes on.
+pub(crate) fn preview_failed_line(why: &str) -> String {
+    format!(
+        "preview failed: {}; the display keeps its last text and the take continues",
+        why.replace('\n', " ")
+    )
+}
+
+/// Written when the preview poller's thread ended badly.
+fn preview_thread_failed_line(why: &str) -> String {
+    format!("the preview thread ended badly: {}", why.replace('\n', " "))
+}
+
 /// Written when no rewrite engine is available to run this take through —
 /// `Resolution::Unavailable`, or a live `Resolution::Engine` call that
 /// failed. Never written for `Resolution::Off`, which is not "unavailable",
@@ -1496,6 +1590,29 @@ fn tell_once(runtime: &Runtime, why: &str) {
             ));
         }
     }
+}
+
+/// The preview side of the runtime, resolved from the loaded configuration.
+/// `notice` is the line to write at start when `[preview] enabled` is on but
+/// the configured recognition engine cannot provide it.
+pub(crate) fn preview_runtime(
+    config: &config::Config,
+    journal: Arc<dyn Journal>,
+) -> (crate::preview::Runtime, Option<String>) {
+    let (engine, notice) = match stt::preview_engine(&config.stt, config.preview.enabled) {
+        Ok(engine) => (engine, None),
+        Err(why) => (None, Some(format!("preview unavailable: {why}"))),
+    };
+    (
+        crate::preview::Runtime {
+            keys: config.preview.clone(),
+            engine,
+            clock: Arc::new(crate::ptt::SystemClock::default()),
+            display: crate::preview::Display::default(),
+            journal,
+        },
+        notice,
+    )
 }
 
 pub fn start() -> Result<Outcome, TransportError> {
@@ -1540,6 +1657,11 @@ pub fn start() -> Result<Outcome, TransportError> {
         e.to_string()
     });
 
+    let (preview, preview_notice) = preview_runtime(&loaded.config, Arc::new(StderrJournal));
+    if let Some(notice) = preview_notice {
+        crate::stderr::line(&notice);
+    }
+
     let recorder = Recorder::spawn(
         || Box::new(crate::capture::cpal_source::CpalSource::new()),
         loaded.config.audio,
@@ -1569,6 +1691,8 @@ pub fn start() -> Result<Outcome, TransportError> {
         },
         journal: Box::new(StderrJournal),
         rewrite,
+        preview,
+        poller: std::sync::Mutex::new(None),
         skip_if_plain: loaded.config.rewrite.skip_if_plain,
         sentence_case: loaded.config.rewrite.sentence_case,
         told: std::sync::atomic::AtomicBool::new(false),
@@ -1765,6 +1889,8 @@ pub mod tests_support {
             },
             journal: Box::new(StderrJournal),
             rewrite: crate::rewrite::Resolution::Off,
+            preview: crate::preview::Runtime::default(),
+            poller: std::sync::Mutex::new(None),
             skip_if_plain: true,
             sentence_case: true,
             told: std::sync::atomic::AtomicBool::new(false),
@@ -1827,6 +1953,8 @@ mod tests {
             },
             journal: Box::new(StderrJournal),
             rewrite: crate::rewrite::Resolution::Off,
+            preview: crate::preview::Runtime::default(),
+            poller: std::sync::Mutex::new(None),
             skip_if_plain: true,
             sentence_case: true,
             told: std::sync::atomic::AtomicBool::new(false),
@@ -1954,11 +2082,12 @@ mod tests {
         loaded.context.file_names += 1;
         loaded.ptt.release_ms += 1;
         loaded.record.transcripts = !running.record.transcripts;
+        loaded.preview.enabled = !running.preview.enabled;
         let plan = plan_reload(&running, &loaded);
         assert_eq!(plan.audio, None);
         assert_eq!(
             plan.restart,
-            vec!["stt", "rewrite", "ui", "delivery", "context", "ptt", "record"]
+            vec!["stt", "rewrite", "ui", "delivery", "preview", "context", "ptt", "record"]
         );
     }
 
@@ -2129,6 +2258,8 @@ mod tests {
             },
             journal: Box::new(StderrJournal),
             rewrite: crate::rewrite::Resolution::Off,
+            preview: crate::preview::Runtime::default(),
+            poller: std::sync::Mutex::new(None),
             skip_if_plain: true,
             sentence_case: true,
             told: std::sync::atomic::AtomicBool::new(false),
@@ -3035,6 +3166,8 @@ mod tests {
             },
             journal: Box::new(StderrJournal),
             rewrite: crate::rewrite::Resolution::Off,
+            preview: crate::preview::Runtime::default(),
+            poller: std::sync::Mutex::new(None),
             skip_if_plain: true,
             sentence_case: true,
             told: std::sync::atomic::AtomicBool::new(false),
@@ -6363,11 +6496,12 @@ mod tests {
     fn each_section_that_differs_alone_is_the_one_named() {
         let running = crate::config::Config::default();
         type Change = fn(&mut crate::config::Config);
-        let cases: [(&str, Change); 7] = [
+        let cases: [(&str, Change); 8] = [
             ("stt", |c| c.stt.language = "ru".to_string()),
             ("rewrite", |c| c.rewrite.agent = "other".to_string()),
             ("ui", |c| c.ui.toasts = !c.ui.toasts),
             ("delivery", |c| c.delivery.submit = !c.delivery.submit),
+            ("preview", |c| c.preview.enabled = !c.preview.enabled),
             ("context", |c| c.context.file_names += 1),
             ("ptt", |c| c.ptt.release_ms += 1),
             ("record", |c| c.record.transcripts = !c.record.transcripts),
@@ -6415,5 +6549,771 @@ mod tests {
         for command in ["dictate", "ptt", "cancel"] {
             assert!(wants_context_note(command), "{command}");
         }
+    }
+
+    // --- live preview
+
+    fn preview_keys(poll_ms: u64) -> crate::config::Preview {
+        crate::config::Preview {
+            enabled: true,
+            poll_ms,
+            tail_ms: 10_000,
+            overlap_ms: 1_000,
+        }
+    }
+
+    /// A runtime with the live preview switched on: the given engine, keys and
+    /// a preview clock the test moves by hand, sharing the journal the test
+    /// reads.
+    fn with_preview(
+        runtime: &mut Runtime,
+        engine: std::sync::Arc<dyn crate::stt::SamplesEngine>,
+        keys: crate::config::Preview,
+        journal: &std::sync::Arc<RecordingJournal>,
+    ) -> std::sync::Arc<crate::ptt::tests_support::TestClock> {
+        let clock = std::sync::Arc::new(crate::ptt::tests_support::TestClock::default());
+        runtime.preview.keys = keys;
+        runtime.preview.engine = Some(engine);
+        runtime.preview.clock =
+            std::sync::Arc::clone(&clock) as std::sync::Arc<dyn crate::ptt::Clock>;
+        runtime.preview.journal = std::sync::Arc::new(TestJournal(std::sync::Arc::clone(journal)));
+        clock
+    }
+
+    fn fed_recorder(tag: &str, feed: &crate::capture::tests_support::Feed) -> Recorder {
+        let feed = feed.clone();
+        Recorder::spawn(
+            move || Box::new(crate::capture::tests_support::FedSource(feed)),
+            crate::config::Audio::default(),
+            takes_dir(tag),
+        )
+    }
+
+    fn wait_for_preview_calls(
+        calls: &std::sync::Arc<std::sync::Mutex<Vec<crate::stt::tests_support::PreviewCall>>>,
+        count: usize,
+    ) -> Vec<crate::stt::tests_support::PreviewCall> {
+        let deadline = std::time::Instant::now() + WITHIN;
+        loop {
+            let seen = calls.lock().unwrap().clone();
+            if seen.len() >= count {
+                return seen;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "expected {count} preview calls, got {seen:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn wait_until_ready(what: &str, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + WITHIN;
+        while !ready() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn wait_preview_parked(clock: &crate::ptt::tests_support::TestClock, waits: u64) {
+        wait_until_ready("the preview poller to park", || clock.waits() >= waits);
+    }
+
+    fn watcher_for(
+        recorder: std::sync::Arc<Recorder>,
+        runtime: std::sync::Arc<Runtime>,
+        stop: std::sync::Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || watch(recorder, runtime, stop))
+    }
+
+    fn stop_watcher(
+        stop: &std::sync::Arc<AtomicBool>,
+        runtime: &Runtime,
+        clock: &crate::ptt::tests_support::TestClock,
+        watcher: thread::JoinHandle<()>,
+    ) {
+        stop.store(true, Ordering::SeqCst);
+        runtime.clock.wake();
+        clock.advance(1);
+        watcher.join().expect("the watcher ends");
+    }
+
+    #[test]
+    fn a_hold_polls_paints_and_commits_through_the_preview_poller() {
+        // P1, P2, P3 and P4 through the daemon's hold path: the poller starts
+        // when the hold goes live, polls the growing tail, commits a repeated
+        // sentence, prompts with it next, and publishes committed plus tail.
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[
+            Ok("spawn worker tasks in parallel."),
+            Ok("spawn worker tasks in parallel."),
+            Ok("in parallel. next"),
+            Ok("in parallel. next"),
+        ]);
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-hold", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(1.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 1);
+        wait_until_ready("the first display", || {
+            runtime.preview.display.get() == "spawn worker tasks in parallel."
+        });
+        wait_preview_parked(&preview_clock, 2);
+
+        feed.push_tone(1.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 2);
+        // The second identical partial committed the sentence; no third poll
+        // is needed for the commit itself.
+        wait_until_ready("the committed display", || {
+            runtime.preview.display.get() == "spawn worker tasks in parallel."
+        });
+        wait_preview_parked(&preview_clock, 3);
+
+        feed.push_tone(2.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 3);
+        wait_until_ready("the next display", || {
+            runtime.preview.display.get() == "spawn worker tasks in parallel. next"
+        });
+        wait_preview_parked(&preview_clock, 4);
+        preview_clock.advance(100);
+        let seen = wait_for_preview_calls(&calls, 4);
+        wait_preview_parked(&preview_clock, 5);
+
+        // P1: a 4 s hold was polled four times, each request no longer than
+        // the take had recorded when it was made.
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert_eq!(seen[0].samples, 16_000);
+        assert_eq!(seen[1].samples, 32_000);
+        assert_eq!(seen[2].samples, 48_000);
+        for call in seen.iter().take(3) {
+            assert!(call.samples <= 64_000);
+        }
+        // P2: empty first prompt, committed text after the commit.
+        assert_eq!(seen[0].prompt, "");
+        assert_eq!(seen[1].prompt, "");
+        assert_eq!(seen[2].prompt, "spawn worker tasks in parallel.");
+        assert_eq!(seen[3].prompt, "spawn worker tasks in parallel.");
+        // P3: committed values seen as prompts form a chain of prefixes.
+        let prompts: Vec<&str> = seen.iter().map(|c| c.prompt.as_str()).collect();
+        for pair in prompts.windows(2) {
+            assert!(pair[1].starts_with(pair[0]), "{prompts:?}");
+        }
+
+        // Release the hold: the take ends, the final transcript is delivered.
+        clock.advance(400);
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(1_000);
+        let delivered = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert!(
+            delivered.iter().any(|call| matches!(
+                call,
+                crate::delivery::tests_support::Call::Insert(pane, text)
+                    if pane == "w1:p1" && text == "Fix the worklog entry"
+            )),
+            "{delivered:?}"
+        );
+        // No preview call starts after the take ends.
+        preview_clock.advance(1_000);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            seen.len(),
+            "a preview call started after end_take"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_preview_error_keeps_the_display_is_journalled_once_and_the_take_delivers() {
+        // P8 through the hold path: errors leave the last display text alone,
+        // the poller recovers, the journal names the failure once per take,
+        // and the final transcript still lands.
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[
+            Ok("first words."),
+            Err("the endpoint refused"),
+            Err("the endpoint refused again"),
+            Ok("first words. second"),
+        ]);
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-errors", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(1.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 1);
+        wait_until_ready("the first display", || {
+            runtime.preview.display.get() == "first words."
+        });
+        wait_preview_parked(&preview_clock, 2);
+
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 2);
+        wait_for_journal(&journal, "preview failed:", WITHIN);
+        assert_eq!(
+            runtime.preview.display.get(),
+            "first words.",
+            "an error keeps the previous text"
+        );
+        wait_preview_parked(&preview_clock, 3);
+
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 3);
+        wait_preview_parked(&preview_clock, 4);
+        let failed_lines = journal
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("preview failed:"))
+            .count();
+        assert_eq!(
+            failed_lines,
+            1,
+            "one journal line per take: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 4);
+        wait_until_ready("the recovered display", || {
+            runtime.preview.display.get() == "first words. second"
+        });
+
+        clock.advance(400);
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(1_000);
+        let delivered = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert!(
+            delivered.iter().any(|call| matches!(
+                call,
+                crate::delivery::tests_support::Call::Insert(pane, _) if pane == "w1:p1"
+            )),
+            "{delivered:?}"
+        );
+        let failed_lines = journal
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("preview failed:"))
+            .count();
+        assert_eq!(failed_lines, 1, "{:?}", journal.0.lock().unwrap());
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn ending_the_take_stops_the_poller_and_drops_the_answer_in_flight() {
+        // P6 through the hold path: `end_take` asks the poller to stop and
+        // joins it; the request that was in flight answers after the stop and
+        // its text never reaches the display; nothing is delivered before the
+        // join ends and no call starts afterwards.
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let (engine, calls) = crate::stt::tests_support::BlockingSamples::new(
+            std::sync::Arc::clone(&gate),
+            "late words",
+        );
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-end", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(2.0);
+        preview_clock.advance(100);
+        gate.wait_until_entered();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        clock.advance(400);
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(1_000);
+        // `stop_preview` takes the poller under its lock only after asking it
+        // to stop, so an empty slot means the stop request is out.
+        wait_until_ready("end_take to stop the poller", || {
+            runtime.poller.lock().unwrap().is_none()
+        });
+        assert!(
+            fake.calls().is_empty(),
+            "the take waits for the join before delivering: {:?}",
+            fake.calls()
+        );
+
+        gate.open();
+        let delivered = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert!(matches!(
+            delivered.first(),
+            Some(crate::delivery::tests_support::Call::Insert(pane, _)) if pane == "w1:p1"
+        ));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            runtime.preview.display.get(),
+            "",
+            "the answer that arrived after the stop was dropped"
+        );
+        preview_clock.advance(1_000);
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "no preview call starts after the take ended"
+        );
+        assert!(
+            !journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.starts_with("preview failed:")),
+            "a dropped answer is not a failure: {:?}",
+            journal.0.lock().unwrap()
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_tap_stops_the_preview_poller_and_discards_the_take() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[Ok("early words")]);
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-tap", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(2.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 1);
+
+        // No repeat ever arrives: held for 0 ms, under the minimum.
+        clock.advance(1_000);
+        wait_for_journal(&journal, "too short", WITHIN);
+        wait_for_idle(&runtime);
+        assert!(
+            runtime.poller.lock().unwrap().is_none(),
+            "a discarded take stops its poller"
+        );
+        preview_clock.advance(1_000);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn shutting_down_with_a_live_hold_stops_the_preview_poller() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[Ok("words")]);
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-shutdown", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(2.0);
+        preview_clock.advance(100);
+        wait_for_preview_calls(&calls, 1);
+
+        stop.store(true, Ordering::SeqCst);
+        runtime.clock.wake();
+        clock.advance(1);
+        watcher.join().expect("the watcher ends");
+        assert!(runtime.poller.lock().unwrap().is_none());
+        assert_eq!(fake.calls().len(), 0);
+        preview_clock.advance(1_000);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let lines = journal.0.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|line| line.contains("kept at ")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn preview_off_sends_no_request_and_the_take_runs_as_before() {
+        // P7, the switch-off half.
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[Ok("never asked")]);
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            crate::config::Preview::default(),
+            &journal,
+        );
+        assert!(!runtime.preview.wanted());
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-off", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        feed.push_tone(2.0);
+        preview_clock.advance(1_000);
+        clock.advance(400);
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(1_000);
+        let delivered = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+        assert!(
+            delivered.iter().any(|call| matches!(
+                call,
+                crate::delivery::tests_support::Call::Insert(pane, text)
+                    if pane == "w1:p1" && text == "Fix the worklog entry"
+            )),
+            "{delivered:?}"
+        );
+        assert_eq!(runtime.preview.display.get(), "");
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn preview_resolves_only_when_enabled_and_the_engine_is_http() {
+        // P7, the resolution half: only `[stt] engine = "http"` provides an
+        // engine; `command` and `candle` resolve none and report why once.
+        let (preview, notice) =
+            preview_runtime(&crate::config::Config::default(), Arc::new(StderrJournal));
+        assert!(!preview.wanted());
+        assert!(preview.engine.is_none());
+        assert!(notice.is_none(), "off is not a failure: {notice:?}");
+
+        for engine in ["command", "candle"] {
+            let mut config = crate::config::Config::default();
+            config.stt.engine = engine.to_string();
+            config.preview.enabled = true;
+            let (preview, notice) = preview_runtime(&config, Arc::new(StderrJournal));
+            assert!(!preview.wanted(), "{engine}");
+            assert!(preview.engine.is_none(), "{engine}");
+            let notice = notice.unwrap_or_else(|| panic!("{engine}: expected a notice"));
+            assert!(notice.starts_with("preview unavailable: "), "{notice}");
+            assert!(notice.contains("http"), "{notice}");
+            assert!(notice.contains("enabled = false"), "{notice}");
+        }
+
+        let mut config = crate::config::Config::default();
+        config.stt.engine = "http".to_string();
+        config.stt.url = "http://127.0.0.1:1/v1/audio/transcriptions".to_string();
+        config.preview.enabled = true;
+        let (preview, notice) = preview_runtime(&config, Arc::new(StderrJournal));
+        assert!(preview.wanted());
+        assert!(preview.engine.is_some());
+        assert!(notice.is_none(), "{notice:?}");
+
+        config.stt.url = String::new();
+        let (preview, notice) = preview_runtime(&config, Arc::new(StderrJournal));
+        assert!(!preview.wanted());
+        let notice = notice.expect("an empty url is reported");
+        assert!(notice.contains("[stt] url"), "{notice}");
+    }
+
+    #[test]
+    fn a_preview_enabled_on_a_command_engine_runs_the_take_without_preview() {
+        let mut config = crate::config::Config::default();
+        config.stt.engine = "command".to_string();
+        config.preview.enabled = true;
+        let (mut preview, notice) = preview_runtime(&config, Arc::new(StderrJournal));
+        assert!(notice.is_some());
+        assert!(!preview.wanted());
+        let preview_clock = std::sync::Arc::new(crate::ptt::tests_support::TestClock::default());
+        preview.clock =
+            std::sync::Arc::clone(&preview_clock) as std::sync::Arc<dyn crate::ptt::Clock>;
+
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        runtime.preview = preview;
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("preview-command", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        feed.push_tone(2.0);
+        preview_clock.advance(1_000);
+        clock.advance(400);
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(1_000);
+        let delivered = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert!(
+            delivered.iter().any(|call| matches!(
+                call,
+                crate::delivery::tests_support::Call::Insert(pane, _) if pane == "w1:p1"
+            )),
+            "{delivered:?}"
+        );
+        assert_eq!(runtime.preview.display.get(), "");
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn the_final_recording_is_the_same_bytes_with_preview_on_as_off() {
+        // P11 through the take path: recognition sees the same WAV bytes
+        // whether or not a preview poller was reading the take while it ran.
+        let run = |tag: &str, preview_on: bool| -> (Vec<u8>, usize) {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+            let journal = std::sync::Arc::new(RecordingJournal::default());
+            runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+            let audio = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::CapturingAudio {
+                text: "fix the worklog entry".to_string(),
+                audio: std::sync::Arc::clone(&audio),
+            }));
+            let (preview_clock, preview_calls) = if preview_on {
+                let (engine, calls) = crate::stt::tests_support::ScriptedSamples::new(&[Ok(
+                    "spawn worker tasks in parallel.",
+                )]);
+                let clock = with_preview(
+                    &mut runtime,
+                    std::sync::Arc::new(engine),
+                    preview_keys(100),
+                    &journal,
+                );
+                (Some(clock), Some(calls))
+            } else {
+                (None, None)
+            };
+            let runtime = std::sync::Arc::new(runtime);
+            let feed = crate::capture::tests_support::Feed::default();
+            let recorder = std::sync::Arc::new(fed_recorder(tag, &feed));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let watcher = watcher_for(
+                std::sync::Arc::clone(&recorder),
+                std::sync::Arc::clone(&runtime),
+                std::sync::Arc::clone(&stop),
+            );
+
+            answer(&request("ptt", PANE_1), &recorder, &runtime);
+            feed.push_tone(2.0);
+            if let Some(clock) = &preview_clock {
+                wait_preview_parked(clock, 1);
+                clock.advance(100);
+                wait_until_ready("a preview request", || {
+                    preview_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.lock().unwrap().is_empty())
+                });
+            }
+            clock.advance(400);
+            answer(&request("ptt", PANE_1), &recorder, &runtime);
+            clock.advance(1_000);
+            wait_for_calls(&fake, WITHIN);
+            wait_for_idle(&runtime);
+            stop_watcher(&stop, &runtime, &clock, watcher);
+
+            let seen = audio.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{tag}");
+            let preview_count = preview_calls
+                .as_ref()
+                .map_or(0, |calls| calls.lock().unwrap().len());
+            (seen[0].clone(), preview_count)
+        };
+
+        let (off, off_preview_calls) = run("preview-bytes-off", false);
+        let (on, on_preview_calls) = run("preview-bytes-on", true);
+        assert_eq!(off_preview_calls, 0);
+        assert!(
+            on_preview_calls >= 1,
+            "the preview must have read the take for this comparison to mean anything"
+        );
+        assert_eq!(&off[0..4], b"RIFF");
+        assert!(off.len() > 44);
+        assert_eq!(on, off, "the recorder's samples changed under the preview");
+    }
+
+    #[test]
+    fn a_release_with_a_preview_request_in_flight_does_not_extend_the_take() {
+        // P6 and P11 together: the preview stop is asked for before the
+        // recorder stops, so audio that keeps arriving while `end_take` waits
+        // for the in-flight answer does not enter the take.
+        let take_with = |tag: &str, blocking: bool| -> (Vec<u8>, usize) {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
+            let journal = std::sync::Arc::new(RecordingJournal::default());
+            runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+            let audio = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::CapturingAudio {
+                text: "fix the worklog entry".to_string(),
+                audio: std::sync::Arc::clone(&audio),
+            }));
+            let gate = std::sync::Arc::new(crate::gate::Gate::default());
+            let (preview_clock, preview_calls) = if blocking {
+                let (engine, calls) = crate::stt::tests_support::BlockingSamples::new(
+                    std::sync::Arc::clone(&gate),
+                    "late words",
+                );
+                let clock = with_preview(
+                    &mut runtime,
+                    std::sync::Arc::new(engine),
+                    preview_keys(100),
+                    &journal,
+                );
+                (Some(clock), Some(calls))
+            } else {
+                (None, None)
+            };
+            let runtime = std::sync::Arc::new(runtime);
+            let feed = crate::capture::tests_support::Feed::default();
+            let recorder = std::sync::Arc::new(fed_recorder(tag, &feed));
+            let takes = takes_dir(tag);
+            if takes.exists() {
+                std::fs::remove_dir_all(&takes).expect("clear the takes directory");
+            }
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let watcher = watcher_for(
+                std::sync::Arc::clone(&recorder),
+                std::sync::Arc::clone(&runtime),
+                std::sync::Arc::clone(&stop),
+            );
+
+            answer(&request("ptt", PANE_1), &recorder, &runtime);
+            feed.push_tone(2.0);
+            if let Some(clock) = &preview_clock {
+                wait_preview_parked(clock, 1);
+                clock.advance(100);
+                gate.wait_until_entered();
+            }
+            clock.advance(400);
+            answer(&request("ptt", PANE_1), &recorder, &runtime);
+            clock.advance(1_000);
+            if preview_calls.is_some() {
+                // The poller has been asked to stop, the recorder has stopped
+                // and written the take, and `end_take` is waiting for the
+                // answer still in flight.
+                wait_until_ready("the take file to be written", || {
+                    !wavs_in(&takes).is_empty()
+                });
+                feed.push_tone(0.5);
+                gate.open();
+            }
+            let delivered = wait_for_calls(&fake, WITHIN);
+            wait_for_idle(&runtime);
+            stop_watcher(&stop, &runtime, &clock, watcher);
+            assert!(
+                !delivered.is_empty(),
+                "{tag}: the take is delivered once the join returns"
+            );
+            let seen = audio.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{tag}");
+            let preview_count = preview_calls
+                .as_ref()
+                .map_or(0, |calls| calls.lock().unwrap().len());
+            (seen[0].clone(), preview_count)
+        };
+
+        let (off, off_calls) = take_with("preview-release-off", false);
+        let (on, on_calls) = take_with("preview-release-on", true);
+        assert_eq!(off_calls, 0);
+        assert_eq!(on_calls, 1, "the one request was in flight at release");
+        // 2 s at 16 kHz is 32 000 samples: 64 000 data bytes plus the header.
+        assert_eq!(off.len(), 44 + 64_000);
+        assert_eq!(on, off, "audio after the release entered the take");
     }
 }
