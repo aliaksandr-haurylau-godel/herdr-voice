@@ -203,8 +203,10 @@ interchangeable engines:
 A short phrase containing neither foreign terms nor names from the context skips
 this stage, so trivial dictation is not delayed by a round trip.
 
-If no engine is available, the transcript is inserted unchanged and the user is
-told once, not on every take.
+When no engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — a deterministic sentence-case pass runs before delivery (section 7, `[rewrite] sentence_case`). When the text starts with a plain lowercase word (after leading whitespace and opening quotes or brackets), or the text after a sentence terminator (`.`, `?`, `!`, with any closing quotes or brackets and whitespace after it) starts with one, its first letter is uppercased. A leading token that is not a plain word (an interior capital, a digit or a connector, as in `iPhone`, `2nd`, `HTTP/2`, `github.com/foo` or `http://example.com`) is left alone, and no later word in that sentence is raised. A `:` is a connector only when the character directly after it is not whitespace and not an opening, closing or terminator character: `http://example.com`, `tel:+123` and `c:\x` stay one token, while a `:` followed by whitespace or at the end of the text is punctuation and the word ends before it (`hello:` and `hello: world` are capitalized as `Hello:` and `Hello: world`). It also turns a standalone `i` and its contractions (`i've`, `i'll`, `i'm`, `i'd`) into `I`/`I've`; a single-letter `i` inside a flag, path, dotted name or identifier (`-i`, `i/o`, `foo.i`, `i.example.com`, `.i`) is not standalone. Nothing else changes, and `sentence_case = false` delivers the raw transcript. It never touches text an engine returned.
+
+If no engine is available, the transcript is delivered through that pass and the
+user is told once, not on every take.
 
 ### Delivery
 
@@ -229,7 +231,7 @@ becomes a message and not a thread that never returns.
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
 | `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
-| the rewrite command | 30 seconds | The transcript is delivered unrewritten and the failure is told once |
+| the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
 inside the client's 120-second wait, and their bounds add to 105 seconds, so the
@@ -439,6 +441,7 @@ args   = []
 skip_if_plain = true
 thinking = true           # http only; false sends "reasoning_effort": "none" so a
                           # reasoning model answers at once
+sentence_case = true      # sentence-case text no rewrite engine returned
 prompt_file = ""
 
 [context]
@@ -480,6 +483,8 @@ the take for the machine. A hundred milliseconds is ten ticks a second, slower
 than the twelve-a-second keypress path the plugin already sustains. It is a
 floor rather than a refusal: an out-of-range value is not a reason to stop the
 daemon starting.
+
+`[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is delivered exactly as returned and is never changed by this key. Setting it to `false` delivers the raw transcript in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
 
 `[record] transcripts` is off, and with it off a take leaves nothing behind, with
 one exception: a take whose transcript is one phrase repeated keeps its recording
