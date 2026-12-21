@@ -46,7 +46,7 @@ impl Display {
         not(test),
         expect(
             dead_code,
-            reason = "the delivery stage reads the published display; nothing in this build does yet"
+            reason = "test-only: production receives the published display through the begin hook's on_display callback"
         )
     )]
     pub(crate) fn get(&self) -> String {
@@ -100,8 +100,14 @@ impl Runtime {
     }
 
     /// Starts the poller for a take that just began, or returns `None` when
-    /// preview is off or cannot run on the configured engine.
-    pub(crate) fn begin(&self, snapshot: Snapshot) -> Option<poller::Poller> {
+    /// preview is off or cannot run on the configured engine. `on_display` is
+    /// called on the poller's thread after each published text reaches
+    /// `display`.
+    pub(crate) fn begin(
+        &self,
+        snapshot: Snapshot,
+        on_display: Box<dyn Fn(String) + Send>,
+    ) -> Option<poller::Poller> {
         if !self.keys.enabled {
             return None;
         }
@@ -118,7 +124,10 @@ impl Runtime {
                 overlap_ms: self.keys.overlap_ms,
             },
             Arc::clone(&self.clock),
-            Box::new(move |text| display.set(text)),
+            Box::new(move |text| {
+                display.set(text.clone());
+                on_display(text);
+            }),
             Box::new(move |why| journal.write(&crate::daemon::preview_failed_line(&why))),
         ))
     }

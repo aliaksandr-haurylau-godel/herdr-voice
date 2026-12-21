@@ -83,8 +83,8 @@ impl Poller {
         self.clock.wake();
     }
 
-    /// Waits for the poller thread to end. A request in flight is bounded by
-    /// the engine's own bound, so this waits at most that long.
+    /// Waits for the poller thread to end: at most the bound on the request
+    /// in flight or on an in-flight preview update.
     pub(crate) fn join(&mut self) -> Result<(), String> {
         let Some(thread) = self.thread.take() else {
             return Ok(());

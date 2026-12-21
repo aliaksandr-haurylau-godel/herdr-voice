@@ -29,6 +29,7 @@ serde_json = "1"
 # copy of a large crate in the tree instead of two.
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 toml = "1"
+unicode-segmentation = "1"
 ureq = { version = "2", features = ["json"] }
 
 # Metal must be enabled on every candle crate, not only candle-core: the fused
