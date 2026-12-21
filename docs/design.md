@@ -222,6 +222,8 @@ gives silence: it is delivered as usual, its recording is kept, and the reply, t
 journal and, with `[ui] toasts` on, a toast say that it is probably not speech
 and where the recording is.
 
+With preview on, the display text is typed into the hold's pinned pane as it changes: each update is compared with the last display text that reached the pane by common grapheme prefix, and only the graphemes that differ are erased with a single `herdr pane send-keys <pane> ...` call carrying one `backspace` argument per erased grapheme cluster, and only the new suffix is typed with `herdr pane send-text <pane> <suffix>`; unchanged text sends nothing, and a last word the new text extends is erased and typed again whole. The text sent carries no carriage return, newline or tab, and no key other than `backspace` is ever sent. Before the final text is inserted or submitted, a live take's own preview is erased with one `send-keys` naming the graphemes of the last display text that reached the pane; a failed preview call during a live take is journaled once per take and the take goes on, and only calls that succeeded count toward the erase. Preview sessions are tracked per pane, so a preview kept after a failed take stays tracked across a take in another pane. Before a kept preview is erased or replaced — by `cancel`, by a dictate into that pane, or by a new hold in the same pane on its first display update (and before its final erase when it never updated the preview) — the daemon reads the pane's recent text with `herdr pane read <pane> --source recent --lines 80 --format text` (bounded at 5 seconds) and erases or replaces only the part of the sent preview the box still ends with: the whole tracked count when the box still ends with the sent text, only the matched prefix's graphemes when the person deleted the rest by hand, and nothing when the box changed otherwise (typed after, cleared, replaced) or when the read fails or exceeds its bound, with one journal line saying the preview was left in place. `cancel` erases every tracked preview and makes no other herdr call; a session whose box read or erase fails stays tracked so a later cancel retries. A failed erase of a kept preview on `cancel` or before a delivery that follows it is journaled for that action with the next step, instead of the "the take continues" line a live take's failed preview call gets. When the final transcription fails the preview stays in the box, and the journal line and, with `[ui] toasts` on, the toast say it was kept and how to clear it (press cancel). A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
+
 ### Preview
 
 While a key is held with `[preview] enabled`, the input box shows the live
@@ -264,8 +266,10 @@ answer slower than `poll_ms` skips the ticks it overran.
 
 A request that fails or exceeds its bound leaves the display on its last text
 and the take goes on; the failure is written to the journal once per take.
-Nothing polls while no take is recording, and a preview adds no process and no
-thread beyond the one poller of a live hold.
+Nothing polls while no take is recording, and a preview adds no long-lived
+process and no thread beyond the one poller of a live hold; its keystrokes reach
+the pane through the same bounded herdr calls as delivery (section 4,
+"Delivery").
 
 ### Bounds on outward calls
 
@@ -275,20 +279,24 @@ becomes a message and not a thread that never returns.
 | Call | Bound | What the person gets after it |
 |---|---|---|
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
-| `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
+| `herdr pane read`, before recognition, and when verifying a kept preview (erase, dictate, or a new hold's first update) | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line. A kept preview whose read fails is left in place and one journal line says so |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
 | the preview request, while a hold records | 2 seconds | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
+| `herdr pane send-keys`, the preview's backspaces and the final erase included, and `pane send-text` while a hold previews | 10 seconds each | The failed live preview call is journaled once per take and the take goes on; a kept preview's erase failure is journaled for the action with the next step; the box keeps what the calls that succeeded sent, and the final erase removes only that |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
 inside the client's 120-second wait, and their bounds add to 105 seconds, so the
 message that arrives names the program and not the daemon. With herdr wedged as well,
 each failure also raises a toast through it, bounded at 10 seconds, and the worst case
 is 125 seconds: the client's report can then come first, and the take still finishes
-and is journaled. On a hold there is no
+and is journaled. When the target pane holds a kept preview, the take first reads the
+pane (bounded at 5 seconds) and erases what still matches with one `herdr pane
+send-keys` call bounded at 10 seconds, so the sum is 120 seconds and the worst case
+140 seconds — past the client's 120-second wait. On a hold there is no
 client waiting; the watcher is back within the same sum and the report is the
 journal line. With preview on, the hold's end also waits for an in-flight preview
-request to stop, bounded at 2 seconds, so its worst case is 107 seconds. The toast
+request to stop, bounded at 2 seconds, waits for an in-flight preview update to finish — at most a box verification read of 5 seconds and a `send-keys` and a `send-text` call of 10 seconds each — and then erases the preview with one more 10-second call before delivery, so its worst case is 140 seconds. A new hold in a pane that still holds a kept preview reads that pane once, bounded at 5 seconds, on the poller's first update past the `min_hold_ms` gate; a hold that ends without ever updating the preview verifies the kept preview the same way before its final erase. The toast
 of a delivery failure goes through the same herdr and has its
 own 10-second bound, so when herdr is the program that wedged, the journal line is
 the report to rely on and the toast is best effort.
