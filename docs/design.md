@@ -132,7 +132,8 @@ disagreement between what the user is looking at and where the text is delivered
 
 ## 4. Pipeline
 
-Four stages, each with an interface and more than one implementation.
+Four stages, each with an interface and more than one implementation, and a
+live preview that reads the same recording while a hold is down.
 
 ### Capture
 
@@ -221,6 +222,51 @@ gives silence: it is delivered as usual, its recording is kept, and the reply, t
 journal and, with `[ui] toasts` on, a toast say that it is probably not speech
 and where the recording is.
 
+### Preview
+
+While a key is held with `[preview] enabled`, the input box shows the live
+transcript, and the batch transcript replaces it when the key comes up. Only
+`[stt] engine = "http"` offers a preview: the endpoint already configured for
+the take is polled with the uncommitted tail of the recording, and every other
+engine runs the take exactly as without the key. When preview is switched on
+with another engine, or with an empty `[stt] url`, the daemon says so once at
+start and runs the take without a preview.
+
+A poller thread of its own serves one hold, started when the hold goes live.
+`end_take` asks it to stop before stopping the recorder, so the take ends where
+the key came up and not where a slow preview request returned, and joins its
+thread after the recorder has stopped and before the take is transcribed. It
+waits `poll_ms` between requests and sends nothing until its window holds a
+second of audio. The window starts at the take's beginning, or after a commit at
+the moment of that commit minus `overlap_ms`. One request carries the audio from
+the window's start to the live edge, capped at `tail_ms + overlap_ms` back from
+the live edge: while the uncommitted audio after the last commit fits in
+`tail_ms`, that is the overlap before the commit plus the uncommitted audio;
+once it outgrows `tail_ms`, the overlap falls outside the cap and the request
+carries the last `tail_ms + overlap_ms` of uncommitted audio. It copies the
+window's samples out of the recorder's buffer under the buffer's lock and
+encodes a 16 kHz mono WAV in memory after releasing it, so the callback that
+delivers audio never waits on a request. The request's prompt is the committed
+text.
+
+The answer is one line: control characters and newlines become single spaces,
+whitespace runs collapse and the ends are trimmed. Its words that repeat the end
+of the committed text are removed, compared without sentence punctuation or
+case, because the window begins `overlap_ms` before the last commit and the
+engine hears those words again. The display text is the committed text followed
+by what is left of the partial. When the longest prefix of the partial ending in
+a sentence terminator — a `.`, `?` or `!` followed by whitespace, the end, or a
+closing quote or bracket, which the prefix includes — is the same in two
+consecutive partials, that prefix is appended to the committed text — which only
+ever grows at its end — and the window moves forward; the committed text is what
+the next request is prompted with. One request is in flight at a time, and an
+answer slower than `poll_ms` skips the ticks it overran.
+
+A request that fails or exceeds its bound leaves the display on its last text
+and the take goes on; the failure is written to the journal once per take.
+Nothing polls while no take is recording, and a preview adds no process and no
+thread beyond the one poller of a live hold.
+
 ### Bounds on outward calls
 
 Every program the daemon waits for has a bound, so a program that stops answering
@@ -232,6 +278,7 @@ becomes a message and not a thread that never returns.
 | `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
+| the preview request, while a hold records | 2 seconds | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
 inside the client's 120-second wait, and their bounds add to 105 seconds, so the
@@ -240,7 +287,9 @@ each failure also raises a toast through it, bounded at 10 seconds, and the wors
 is 125 seconds: the client's report can then come first, and the take still finishes
 and is journaled. On a hold there is no
 client waiting; the watcher is back within the same sum and the report is the
-journal line. The toast of a delivery failure goes through the same herdr and has its
+journal line. With preview on, the hold's end also waits for an in-flight preview
+request to stop, bounded at 2 seconds, so its worst case is 107 seconds. The toast
+of a delivery failure goes through the same herdr and has its
 own 10-second bound, so when herdr is the program that wedged, the journal line is
 the report to rely on and the toast is best effort.
 
@@ -292,7 +341,9 @@ worse than pressing it twice.
 
 While a take runs, three surfaces say what it is doing. Three because the
 sidebar can be collapsed, and then only the tab bar is left; two mechanisms,
-because one rename paints two of them.
+because one rename paints two of them. While a hold records with preview on,
+the input box shows the live text described in section 4 "Preview" while the
+token shows REC; the batch transcript replaces it when the key comes up.
 
 | surface | painted by |
 |---|---|
@@ -464,6 +515,12 @@ toasts = true
 [delivery]
 submit = false
 
+[preview]
+enabled = false           # poll the [stt] http endpoint while a hold records
+poll_ms = 750             # request interval; floor 100
+tail_ms = 10000           # uncommitted audio per request, capped with overlap; floor 1000
+overlap_ms = 1000         # audio before the last commit re-sent for context
+
 [record]
 transcripts = false       # keep each take's transcript and rewrite on disk
 ```
@@ -483,6 +540,21 @@ the take for the machine. A hundred milliseconds is ten ticks a second, slower
 than the twelve-a-second keypress path the plugin already sustains. It is a
 floor rather than a refusal: an out-of-range value is not a reason to stop the
 daemon starting.
+
+`[preview] enabled` defaults to `false`. Switched on, a held key polls the
+uncommitted tail of the recording through the `[stt] engine = "http"` endpoint
+every `poll_ms` and shows the live text in the input box (section 4, "Preview");
+`[stt] url` must be set as well. Any other configured engine gives no preview:
+the daemon says so once at start and runs the take as though the key were off.
+`tail_ms` is how much uncommitted audio a request carries past the last commit
+before the window is trimmed, and `overlap_ms` the audio before the last commit
+re-sent with it so a word split across the commit point is heard in context; a
+request never carries more than `tail_ms + overlap_ms` of audio back from the
+live edge, and once the uncommitted audio outgrows `tail_ms` it carries the last
+`tail_ms + overlap_ms` of that audio. `poll_ms` is raised to 100 ms and `tail_ms`
+to 1000 ms when a configuration file asks for less; `overlap_ms` has no floor
+above zero, and zero re-sends none of the committed audio. The preview request's
+2-second bound in the table under "Bounds on outward calls" is not a key.
 
 `[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is delivered exactly as returned and is never changed by this key. Setting it to `false` delivers the raw transcript in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
 
