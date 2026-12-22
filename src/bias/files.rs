@@ -139,6 +139,8 @@ mod tests {
         run(dir, &["init", "-q"]);
         run(dir, &["config", "user.email", "test@example.invalid"]);
         run(dir, &["config", "user.name", "Test"]);
+        // A machine-wide `core.hooksPath` would run its hooks on these commits.
+        run(dir, &["config", "core.hooksPath", ".git/hooks"]);
     }
 
     #[test]

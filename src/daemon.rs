@@ -3467,6 +3467,8 @@ mod tests {
             vec!["init", "-q"],
             vec!["config", "user.email", "test@example.invalid"],
             vec!["config", "user.name", "Test"],
+            // A machine-wide `core.hooksPath` would run its hooks on this commit.
+            vec!["config", "core.hooksPath", ".git/hooks"],
         ] {
             let status = std::process::Command::new("git")
                 .current_dir(dir)
