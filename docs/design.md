@@ -283,6 +283,8 @@ the end of what was said disappears. The value is a configuration key rather
 than a constant because the measurement that would settle it, the worst gap
 inside a hold on a loaded machine, is issue #56 and has not been made.
 
+`release_ms` also has to be longer than the desktop's key-repeat delay, the wait between the first press and the first repeat. Below it, that first press ends as a tap of 0 ms, its recording is discarded, and the hold only starts with the first repeat: with a 500 ms delay and `release_ms = 150`, the first half second of speech is lost.
+
 A toggle action remains for long dictation, where holding a key for a minute is
 worse than pressing it twice.
 
