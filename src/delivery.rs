@@ -67,6 +67,13 @@ pub fn deliver(
     pane: &str,
     text: &str,
 ) -> Result<(), DeliveryError> {
+    // Nothing to put in the box: an empty insert would still call herdr with
+    // an empty argument, and an empty submit would press enter in an agent's
+    // prompt with no text. A take whose transcript cleaned to nothing ends as
+    // delivered without any herdr call.
+    if text.trim().is_empty() {
+        return Ok(());
+    }
     // How herdr encodes "no agent" was never established: it may omit the
     // field or send an empty string. An empty agent is treated the same as
     // no agent, so it falls back to inserting rather than submitting.
@@ -74,7 +81,10 @@ pub fn deliver(
     if submit && agent.is_some() {
         deliverer.submit(pane, text)
     } else {
-        deliverer.insert(pane, text)
+        // One space after each inserted take keeps two stacked takes apart; a
+        // submitted take leaves nothing in the box and gets none. Trimmed first
+        // so an engine's own trailing whitespace never makes it two.
+        deliverer.insert(pane, &format!("{} ", text.trim()))
     }
 }
 
@@ -416,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             fake.calls(),
-            vec![Call::Insert("w1:p2".into(), "hello".into())]
+            vec![Call::Insert("w1:p2".into(), "hello ".into())]
         );
     }
 
@@ -439,7 +449,7 @@ mod tests {
         assert_eq!(deliver(&fake, true, None, "w1:p2", "hello"), Ok(()));
         assert_eq!(
             fake.calls(),
-            vec![Call::Insert("w1:p2".into(), "hello".into())]
+            vec![Call::Insert("w1:p2".into(), "hello ".into())]
         );
     }
 
@@ -453,7 +463,7 @@ mod tests {
         assert_eq!(deliver(&fake, true, Some(""), "w1:p2", "hello"), Ok(()));
         assert_eq!(
             fake.calls(),
-            vec![Call::Insert("w1:p2".into(), "hello".into())]
+            vec![Call::Insert("w1:p2".into(), "hello ".into())]
         );
     }
 
