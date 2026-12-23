@@ -1046,7 +1046,7 @@ fn transcribe(runtime: &Runtime, take: &crate::capture::Take, bias: &str) -> (Re
 
 /// Recognition's answer as one line: control characters and whitespace runs
 /// become one space, and the ends are trimmed.
-fn clean_transcript(text: &str) -> String {
+pub(crate) fn clean_transcript(text: &str) -> String {
     text.split(|c: char| c.is_control() || c.is_whitespace())
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -2678,6 +2678,125 @@ mod tests {
                 .expect("a stem")
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What one take did when its `http` rewrite endpoint answered.
+    struct EndpointTake {
+        url: String,
+        calls: Vec<crate::delivery::tests_support::Call>,
+        journal: Vec<String>,
+        record: serde_json::Value,
+    }
+
+    /// One take through `transcribe` whose rewrite is a real `HttpEngine`
+    /// against a local endpoint answering 200 with `content`, with toasts and
+    /// records on and the plain-phrase skip off.
+    fn take_through_an_endpoint(tag: &str, transcript: &str, content: &str) -> EndpointTake {
+        let body = serde_json::json!({ "choices": [{ "message": { "content": content } }] });
+        // Leaked so the test double, which takes a `'static` body, can serve it.
+        let (url, _server) = crate::rewrite::http::tests_support::respond_once(Box::leak(
+            body.to_string().into_boxed_str(),
+        ));
+        let (mut runtime, journal, dir) = runtime_recording(transcript, None, tag);
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        runtime.deliverer = Box::new(fake.clone());
+        runtime.delivery_settings.toasts = true;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+            crate::rewrite::http::HttpEngine::new(url.clone(), String::new(), String::new()),
+        ));
+        let (reply, reported) = transcribe(&runtime, &take_for_recording(tag), "");
+        assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
+        assert_eq!(reported, Reported::No, "{tag}");
+        let record = only_record_in(&dir);
+        std::fs::remove_dir_all(&dir).expect("remove the records");
+        EndpointTake {
+            url,
+            calls: fake.calls(),
+            journal: journalled(&journal),
+            record,
+        }
+    }
+
+    #[test]
+    fn a_blank_http_rewrite_never_replaces_speech() {
+        for (n, (content, expected)) in [
+            ("  ", "spawn worker tasks "),
+            ("", "spawn worker tasks "),
+            ("\u{0}\u{1b}", "spawn worker tasks "),
+            // The nearest answer that does say something is delivered as it is.
+            (".", ". "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("endpoint-blank-{n}");
+            let mut calls = take_through_an_endpoint(&tag, "spawn worker tasks", content).calls;
+            calls.retain(|call| !matches!(call, crate::delivery::tests_support::Call::Notify(..)));
+            assert_eq!(
+                calls,
+                vec![crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    expected.into()
+                )],
+                "the endpoint answered {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_http_rewrite_is_recorded_and_told_as_a_failure() {
+        let take = take_through_an_endpoint("endpoint-told", "spawn worker tasks", "  ");
+        let toasts: Vec<&str> = take
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                crate::delivery::tests_support::Call::Notify(title, body)
+                    if title == "Rewrite unavailable" =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toasts.len(), 1, "{:?}", take.calls);
+        assert!(toasts[0].contains(&take.url), "the endpoint: {toasts:?}");
+        assert!(
+            toasts[0].contains("[rewrite] model"),
+            "the next step: {toasts:?}"
+        );
+        let notices: Vec<&String> = take
+            .journal
+            .iter()
+            .filter(|line| line.starts_with("rewrite unavailable: "))
+            .collect();
+        assert_eq!(
+            notices,
+            vec![&format!("rewrite unavailable: {}", toasts[0])]
+        );
+        assert_eq!(
+            take.record["rewrite"],
+            serde_json::json!({ "ran": false, "why": "failed", "detail": toasts[0] })
+        );
+    }
+
+    #[test]
+    fn a_blank_http_rewrite_of_a_silent_take_stays_quiet() {
+        for (n, (transcript, content)) in [("", "  "), (" \n", ""), ("", "\u{0}")]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = format!("endpoint-silent-{n}");
+            let take = take_through_an_endpoint(&tag, transcript, content);
+            assert_eq!(take.calls, vec![], "{tag}: neither text nor toast");
+            assert!(
+                !take
+                    .journal
+                    .iter()
+                    .any(|line| line.contains("rewrite unavailable")),
+                "{tag}: {:?}",
+                take.journal
+            );
+        }
     }
 
     #[test]
@@ -6499,6 +6618,34 @@ mod tests {
             vec![crate::delivery::tests_support::Call::Insert(
                 "wJ:pE".into(),
                 "fixed words. ".into()
+            )]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_command_that_prints_only_a_control_character_never_replaces_speech() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "spawn worker tasks in parallel".to_string(),
+        ))));
+        runtime.skip_if_plain = false;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+            crate::rewrite::command::CommandEngine::new(vec![
+                "sh".into(),
+                "-c".into(),
+                r"printf '\001'".into(),
+            ]),
+        ));
+        let take = take_for_recording("rewrite-command-blank");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "spawn worker tasks in parallel ".into()
             )]
         );
     }

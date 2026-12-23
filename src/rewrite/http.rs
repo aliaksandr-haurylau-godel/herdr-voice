@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::Read;
 use std::time::Duration;
 
+use crate::daemon::clean_transcript;
 use crate::http_failure::{body_note, Cause};
 
 /// The markers that fence the transcript inside the `user` message. Named
@@ -153,6 +154,11 @@ pub enum HttpError {
         url: String,
         detail: String,
     },
+    /// The server answered speech with nothing but whitespace and control
+    /// characters. Delivering that would discard what the person said.
+    Blank {
+        url: String,
+    },
     /// The server refused, with a 4xx status, a request that carried
     /// `"reasoning_effort": "none"` because `[rewrite] thinking = false`. Kept
     /// apart from `Failed` so the message can name the key as a likely cause:
@@ -178,6 +184,10 @@ impl fmt::Display for HttpError {
             HttpError::Unreadable { url, detail } => write!(
                 f,
                 "{url:?} answered with something this could not read: {detail}"
+            ),
+            HttpError::Blank { url } => write!(
+                f,
+                "{url:?} answered with an empty rewrite. Check your [rewrite] model"
             ),
         }
     }
@@ -249,6 +259,17 @@ impl HttpEngine {
             .and_then(|c| c.as_str());
 
         match content {
+            // A blank answer to a blank transcript loses nothing, so a silent take
+            // stays quiet.
+            Some(text) if clean_transcript(text).is_empty() => {
+                if clean_transcript(transcript).is_empty() {
+                    Ok(String::new())
+                } else {
+                    Err(HttpError::Blank {
+                        url: self.url.clone(),
+                    })
+                }
+            }
             Some(text) => Ok(text.trim().to_string()),
             None => Err(HttpError::Unreadable {
                 url: self.url.clone(),
@@ -262,8 +283,7 @@ impl HttpEngine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests_support {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -277,14 +297,16 @@ mod tests {
     /// into a reset instead of an orderly shutdown, which showed up as an
     /// intermittent, unrelated-looking read failure on the client side when
     /// this used to read a single fixed-size chunk and stop.
-    fn respond_once(response_body: &'static str) -> (String, std::thread::JoinHandle<String>) {
+    pub(crate) fn respond_once(
+        response_body: &'static str,
+    ) -> (String, std::thread::JoinHandle<String>) {
         respond_once_with_status("200 OK", response_body)
     }
 
     /// The same double as `respond_once`, with the status line as a
     /// parameter — so a test can drive `ureq::Error::Status` without a
     /// second, near-duplicate listener implementation.
-    fn respond_once_with_status(
+    pub(crate) fn respond_once_with_status(
         status_line: &'static str,
         response_body: &'static str,
     ) -> (String, std::thread::JoinHandle<String>) {
@@ -296,7 +318,7 @@ mod tests {
     }
 
     /// Serves one fixed, complete HTTP response text to one connection.
-    fn serve_once(response: String) -> (String, std::thread::JoinHandle<String>) {
+    pub(crate) fn serve_once(response: String) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         let url = format!("http://{addr}/v1/chat/completions");
@@ -342,6 +364,13 @@ mod tests {
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         haystack.windows(needle.len()).position(|w| w == needle)
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::{respond_once, respond_once_with_status, serve_once};
+    use super::*;
+    use std::net::TcpListener;
 
     /// Accepts one connection and reads it until the client gives up and
     /// closes: the server that never answers. Draining matters for the same
