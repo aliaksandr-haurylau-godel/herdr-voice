@@ -1135,6 +1135,7 @@ fn transcribe_take(
     match crate::delivery::deliver(
         runtime.deliverer.as_ref(),
         runtime.delivery_settings.submit,
+        runtime.delivery_settings.stt_tags,
         take.agent.as_deref(),
         &take.target,
         &text,
@@ -1573,6 +1574,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         deliverer: Box::new(crate::delivery::HerdrDeliverer::new()),
         delivery_settings: crate::delivery::Settings {
             submit: loaded.config.delivery.submit,
+            stt_tags: loaded.config.delivery.stt_tags,
             toasts: loaded.config.ui.toasts,
         },
         journal: Box::new(StderrJournal),
@@ -1768,6 +1770,7 @@ pub mod tests_support {
             deliverer: Box::new(crate::delivery::tests_support::FakeDeliverer::ok()),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -1829,6 +1832,7 @@ mod tests {
             deliverer: Box::new(crate::delivery::tests_support::FakeDeliverer::ok()),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -2130,6 +2134,7 @@ mod tests {
             deliverer: Box::new(deliverer),
             delivery_settings: crate::delivery::Settings {
                 submit,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -3038,6 +3043,7 @@ mod tests {
             deliverer: Box::new(fake),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -6501,5 +6507,116 @@ mod tests {
                 "fixed words. ".into()
             )]
         );
+    }
+
+    #[test]
+    fn stt_tags_wrap_the_delivered_text_for_both_insert_and_submit() {
+        for (tag, submit, expected) in [
+            (
+                "insert",
+                false,
+                crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    "<stt>fix the header</stt> ".into(),
+                ),
+            ),
+            (
+                "submit",
+                true,
+                crate::delivery::tests_support::Call::Submit(
+                    "wJ:pE".into(),
+                    "<stt>fix the header</stt>".into(),
+                ),
+            ),
+        ] {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                "fix the header".to_string(),
+            ))));
+            runtime.rewrite = crate::rewrite::Resolution::Off;
+            runtime.delivery_settings.submit = submit;
+            runtime.delivery_settings.stt_tags = true;
+            let mut take = take_for_recording(&format!("stt-tags-{tag}"));
+            take.agent = Some("claude".to_string());
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
+            assert_eq!(fake.calls(), vec![expected], "{tag}");
+        }
+    }
+
+    #[test]
+    fn stt_tags_wrap_a_rewrite_engines_answer_untouched_inside_the_tags() {
+        for (n, (engine_text, expected)) in [
+            ("Fixed  the header!", "<stt>Fixed  the header!</stt> "),
+            ("Fixed  the header!\n", "<stt>Fixed  the header!</stt> "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                "spawn worker tasks in parallel".to_string(),
+            ))));
+            runtime.skip_if_plain = false;
+            runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+                crate::rewrite::tests_support::Fake(Ok(engine_text.to_string())),
+            ));
+            runtime.delivery_settings.stt_tags = true;
+            let mut take = take_for_recording(&format!("stt-tags-rewrite-{n}"));
+            take.agent = Some("claude".to_string());
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{engine_text:?}: {reply:?}");
+            assert_eq!(
+                fake.calls(),
+                vec![crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    expected.to_string()
+                )],
+                "{engine_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_record_the_delivering_line_and_the_failed_reply_hold_the_text_without_stt_tags() {
+        let dir = records_dir("stt-tags-record-journal");
+        let _cleanup = std::fs::remove_dir_all(&dir);
+        let fake = crate::delivery::tests_support::FakeDeliverer::failing(
+            crate::delivery::DeliveryError::Rejected("pane_not_found".into()),
+        );
+        let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "fix the header".to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        runtime.records = Some(crate::record::Records::new(dir.clone()));
+        runtime.delivery_settings.stt_tags = true;
+        let mut take = take_for_recording("stt-tags-record-journal");
+        take.agent = Some("claude".to_string());
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "<stt>fix the header</stt> ".into()
+            )]
+        );
+        let doc = only_record_in(&dir);
+        assert_eq!(doc["transcript"], "fix the header");
+        let lines = journalled(&journal);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "delivering: fix the header"),
+            "{lines:?}"
+        );
+        let Reply::Error(text) = reply else {
+            panic!("expected a failed delivery, got {reply:?}");
+        };
+        assert!(text.ends_with("text: fix the header"), "{text:?}");
+        assert!(!text.contains("<stt>"), "{text:?}");
+        let _cleanup = std::fs::remove_dir_all(&dir);
     }
 }

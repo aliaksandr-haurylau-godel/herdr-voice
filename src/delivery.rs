@@ -51,18 +51,28 @@ pub trait Deliverer: Send + Sync {
     fn notify(&self, title: &str, body: &str) -> Result<(), DeliveryError>;
 }
 
-/// `[delivery] submit` and `[ui] toasts`, resolved once at daemon start.
+/// `[delivery] submit`, `[delivery] stt_tags` and `[ui] toasts`, resolved once
+/// at daemon start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub submit: bool,
+    pub stt_tags: bool,
     pub toasts: bool,
 }
 
-/// `submit` is `Settings.submit`; `agent` is `Take.agent` — neither is
-/// looked up again here.
+/// The tag name wrapped around delivered text when `[delivery] stt_tags` is on.
+const STT_TAG: &str = "stt";
+
+fn wrap_stt_tags(text: &str) -> String {
+    format!("<{STT_TAG}>{text}</{STT_TAG}>")
+}
+
+/// `submit` and `stt_tags` are `Settings.submit` and `Settings.stt_tags`;
+/// `agent` is `Take.agent` — none is looked up again here.
 pub fn deliver(
     deliverer: &dyn Deliverer,
     submit: bool,
+    stt_tags: bool,
     agent: Option<&str>,
     pane: &str,
     text: &str,
@@ -78,13 +88,27 @@ pub fn deliver(
     // field or send an empty string. An empty agent is treated the same as
     // no agent, so it falls back to inserting rather than submitting.
     let agent = agent.filter(|a| !a.is_empty());
+    // Tags only go where a model reads them: a shell would take `<stt>` as a
+    // redirect.
+    let tags = stt_tags && agent.is_some();
     if submit && agent.is_some() {
-        deliverer.submit(pane, text)
+        let text = if tags {
+            wrap_stt_tags(text)
+        } else {
+            text.to_string()
+        };
+        deliverer.submit(pane, &text)
     } else {
         // One space after each inserted take keeps two stacked takes apart; a
         // submitted take leaves nothing in the box and gets none. Trimmed first
         // so an engine's own trailing whitespace never makes it two.
-        deliverer.insert(pane, &format!("{} ", text.trim()))
+        let trimmed = text.trim();
+        let body = if tags {
+            wrap_stt_tags(trimmed)
+        } else {
+            trimmed.to_string()
+        };
+        deliverer.insert(pane, &format!("{body} "))
     }
 }
 
@@ -421,7 +445,7 @@ mod tests {
     fn insert_only_never_calls_submit() {
         let fake = FakeDeliverer::ok();
         assert_eq!(
-            deliver(&fake, false, Some("claude"), "w1:p2", "hello"),
+            deliver(&fake, false, false, Some("claude"), "w1:p2", "hello"),
             Ok(())
         );
         assert_eq!(
@@ -434,7 +458,7 @@ mod tests {
     fn submit_calls_submit_when_an_agent_is_named() {
         let fake = FakeDeliverer::ok();
         assert_eq!(
-            deliver(&fake, true, Some("claude"), "w1:p2", "hello"),
+            deliver(&fake, true, false, Some("claude"), "w1:p2", "hello"),
             Ok(())
         );
         assert_eq!(
@@ -446,7 +470,7 @@ mod tests {
     #[test]
     fn submit_falls_back_to_insert_when_no_agent_is_named() {
         let fake = FakeDeliverer::ok();
-        assert_eq!(deliver(&fake, true, None, "w1:p2", "hello"), Ok(()));
+        assert_eq!(deliver(&fake, true, false, None, "w1:p2", "hello"), Ok(()));
         assert_eq!(
             fake.calls(),
             vec![Call::Insert("w1:p2".into(), "hello ".into())]
@@ -460,7 +484,10 @@ mod tests {
         // Defend against both, since Some("").is_some() alone would submit to
         // a pane the criterion requires only an insert into.
         let fake = FakeDeliverer::ok();
-        assert_eq!(deliver(&fake, true, Some(""), "w1:p2", "hello"), Ok(()));
+        assert_eq!(
+            deliver(&fake, true, false, Some(""), "w1:p2", "hello"),
+            Ok(())
+        );
         assert_eq!(
             fake.calls(),
             vec![Call::Insert("w1:p2".into(), "hello ".into())]
@@ -470,11 +497,129 @@ mod tests {
     #[test]
     fn a_rejected_call_is_propagated_unchanged() {
         let fake = FakeDeliverer::failing(DeliveryError::Rejected("pane_not_found".into()));
-        let result = deliver(&fake, false, None, "w99:p99", "hello");
+        let result = deliver(&fake, false, false, None, "w99:p99", "hello");
         assert_eq!(
             result,
             Err(DeliveryError::Rejected("pane_not_found".into()))
         );
+    }
+
+    #[test]
+    fn stt_tags_wrap_an_insert_and_leave_the_added_space_outside_the_tags() {
+        let fake = FakeDeliverer::ok();
+        assert_eq!(
+            deliver(
+                &fake,
+                false,
+                true,
+                Some("claude"),
+                "w1:p2",
+                "fix the header"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Insert(
+                "w1:p2".into(),
+                "<stt>fix the header</stt> ".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn stt_tags_wrap_a_submit_and_add_no_space() {
+        let fake = FakeDeliverer::ok();
+        assert_eq!(
+            deliver(&fake, true, true, Some("claude"), "w1:p2", "fix the header"),
+            Ok(())
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![Call::Submit(
+                "w1:p2".into(),
+                "<stt>fix the header</stt>".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn stt_tags_off_keeps_every_delivery_byte_for_byte() {
+        for (submit, agent, expected) in [
+            (
+                false,
+                Some("claude"),
+                Call::Insert("w1:p2".into(), "fix the header ".into()),
+            ),
+            (
+                true,
+                Some("claude"),
+                Call::Submit("w1:p2".into(), "fix the header".into()),
+            ),
+            (
+                false,
+                None,
+                Call::Insert("w1:p2".into(), "fix the header ".into()),
+            ),
+        ] {
+            let fake = FakeDeliverer::ok();
+            assert_eq!(
+                deliver(&fake, submit, false, agent, "w1:p2", "fix the header"),
+                Ok(()),
+                "submit={submit} agent={agent:?}"
+            );
+            assert_eq!(
+                fake.calls(),
+                vec![expected],
+                "submit={submit} agent={agent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stt_tags_are_left_off_when_no_agent_is_in_the_pane() {
+        for (submit, agent) in [
+            (false, None),
+            (false, Some("")),
+            (true, None),
+            (true, Some("")),
+        ] {
+            let fake = FakeDeliverer::ok();
+            assert_eq!(
+                deliver(&fake, submit, true, agent, "w1:p2", "fix the header"),
+                Ok(()),
+                "submit={submit} agent={agent:?}"
+            );
+            assert_eq!(
+                fake.calls(),
+                vec![Call::Insert("w1:p2".into(), "fix the header ".into())],
+                "submit={submit} agent={agent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_take_with_stt_tags_on_delivers_nothing() {
+        for (submit, agent) in [
+            (false, Some("claude")),
+            (true, Some("claude")),
+            (false, None),
+            (true, None),
+        ] {
+            for text in ["", " ", "\n", " \t \n"] {
+                let fake = FakeDeliverer::ok();
+                assert_eq!(
+                    deliver(&fake, submit, true, agent, "w1:p2", text),
+                    Ok(()),
+                    "submit={submit} agent={agent:?} text={text:?}"
+                );
+                assert!(
+                    fake.calls().is_empty(),
+                    "submit={submit} agent={agent:?} text={text:?}: {:?}",
+                    fake.calls()
+                );
+            }
+        }
     }
 
     /// A small program that writes the argv it was invoked with, one line
