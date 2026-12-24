@@ -9,6 +9,7 @@ use std::fmt;
 use std::process::Command;
 use std::time::Duration;
 
+use crate::daemon::clean_transcript;
 use crate::outward::{self, RunError};
 
 /// Replace the placeholders, and append the transcript when the list never
@@ -160,7 +161,7 @@ impl CommandEngine {
         }
 
         let rewritten = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if rewritten.is_empty() {
+        if clean_transcript(&rewritten).is_empty() {
             return Err(CommandError::Silent {
                 program: program.clone(),
             });
