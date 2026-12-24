@@ -13,6 +13,7 @@ pub mod command;
 pub mod http;
 pub(crate) mod quotes;
 pub mod skip;
+pub(crate) mod stutters;
 
 pub trait Engine: Send + Sync {
     fn rewrite(&self, transcript: &str, bias: &str) -> Result<String, EngineError>;

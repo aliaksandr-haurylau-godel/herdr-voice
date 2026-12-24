@@ -122,6 +122,8 @@ pub struct Runtime {
     pub sentence_case: bool,
     /// `[rewrite] spoken_quotes`, read once with the rest of the configuration.
     pub spoken_quotes: bool,
+    /// `[rewrite] stutters`, read once with the rest of the configuration.
+    pub stutters: bool,
     /// Whether the "rewrite unavailable" notice has already been given once
     /// in this daemon's lifetime — `Relaxed` is enough: the worst case under
     /// concurrent takes is two notices instead of one, not a correctness
@@ -1098,18 +1100,26 @@ fn transcribe_take(
             since: runtime.clock.now(),
         },
     );
-    let rewrite = resolve_rewrite(runtime, &text, bias);
     let transcript = text;
-    // Both text passes are for text no rewrite engine produced: an engine's
-    // own answer is delivered exactly as it returned it. Spoken quote commands
-    // are converted before the sentence-case pass, which sees the quoted text.
+    let corrected = if runtime.stutters {
+        crate::rewrite::stutters::stutters(&transcript)
+    } else {
+        transcript.clone()
+    };
+    let rewrite = resolve_rewrite(runtime, &corrected, bias);
+    // The three text passes: stutters runs before the engine and before both
+    // other passes, so the engine receives the corrected transcript. The quote
+    // and sentence-case passes are for text no rewrite engine produced: an
+    // engine's own answer is delivered exactly as it returned it. Spoken quote
+    // commands are converted before the sentence-case pass, which sees the
+    // quoted text.
     let text = match &rewrite {
         crate::record::Rewrite::Ran { text } => text.clone(),
         _ => {
             let text = if runtime.spoken_quotes {
-                crate::rewrite::quotes::spoken_quotes(&transcript)
+                crate::rewrite::quotes::spoken_quotes(&corrected)
             } else {
-                transcript.clone()
+                corrected.clone()
             };
             if runtime.sentence_case {
                 crate::rewrite::case::sentence_case(&text)
@@ -1585,6 +1595,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         skip_if_plain: loaded.config.rewrite.skip_if_plain,
         sentence_case: loaded.config.rewrite.sentence_case,
         spoken_quotes: loaded.config.rewrite.spoken_quotes,
+        stutters: loaded.config.rewrite.stutters,
         told: std::sync::atomic::AtomicBool::new(false),
         hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
         ptt: crate::ptt::Settings {
@@ -1782,6 +1793,7 @@ pub mod tests_support {
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
+            stutters: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -1845,6 +1857,7 @@ mod tests {
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
+            stutters: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -2148,6 +2161,7 @@ mod tests {
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
+            stutters: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -3055,6 +3069,7 @@ mod tests {
             skip_if_plain: true,
             sentence_case: true,
             spoken_quotes: false,
+            stutters: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -3477,15 +3492,16 @@ mod tests {
     }
 
     /// One take through `transcribe` with the given recognised transcript, the
-    /// given rewrite resolution, and the three rewrite keys. Returns the
+    /// given rewrite resolution, and the four rewrite keys. Returns the
     /// delivery fake's calls and the journal lines.
-    fn delivered_with_casing(
+    fn delivered_with_passes(
         tag: &str,
         transcript: &str,
         rewrite: crate::rewrite::Resolution,
         skip_if_plain: bool,
         sentence_case: bool,
         spoken_quotes: bool,
+        stutters: bool,
     ) -> (Vec<crate::delivery::tests_support::Call>, Vec<String>) {
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
         let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
@@ -3496,11 +3512,32 @@ mod tests {
         runtime.skip_if_plain = skip_if_plain;
         runtime.sentence_case = sentence_case;
         runtime.spoken_quotes = spoken_quotes;
+        runtime.stutters = stutters;
         let take = take_for_recording(tag);
         let (reply, reported) = transcribe(&runtime, &take, "");
         assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
         assert_eq!(reported, Reported::No, "{tag}");
         (fake.calls(), journalled(&journal))
+    }
+
+    /// The same with `[rewrite] stutters` off, for the passes before it.
+    fn delivered_with_casing(
+        tag: &str,
+        transcript: &str,
+        rewrite: crate::rewrite::Resolution,
+        skip_if_plain: bool,
+        sentence_case: bool,
+        spoken_quotes: bool,
+    ) -> (Vec<crate::delivery::tests_support::Call>, Vec<String>) {
+        delivered_with_passes(
+            tag,
+            transcript,
+            rewrite,
+            skip_if_plain,
+            sentence_case,
+            spoken_quotes,
+            false,
+        )
     }
 
     fn inserted_text(tag: &str, calls: &[crate::delivery::tests_support::Call]) -> String {
@@ -3841,6 +3878,185 @@ mod tests {
             true,
         );
         assert_eq!(inserted_text("q4", &calls), "\"Hello meow\".");
+    }
+
+    /// Every input from the stutter acceptance tables.
+    const STUTTER_TABLE_INPUTS: &[&str] = &[
+        "Maybe open the PRs for the changes, for the local changes.",
+        "The file is in, the file is still in the repo",
+        "Like if, if all caches are off",
+        "Change the background of the, of the model itself",
+        "The, the, the header",
+        "And the the header",
+        "This probably isn't, isn't okay.",
+        "Change the, uh, the header",
+        "of the, um, of the model",
+        "But... But the header",
+        "my — my header",
+        "Change the, change the header",
+        "and less words, and less words on the slides",
+        "It is very, very good.",
+        "No, no, stop.",
+        "a major, major issue",
+        "I tried it, it works.",
+        "I like that, that is good.",
+        "what it's for, for example",
+        "if you want to, to be fair",
+        "log in in the morning",
+        "I had had enough.",
+        "I know that that is it.",
+        "I told you you should.",
+        "on and on and on",
+        "more and more and more",
+        "step by step by step",
+        "again and again",
+        "Meow, meow, meow.",
+        "Be quick, be quick, be quick.",
+        "Done. Done.",
+        "for the red one, for the blue one",
+        "rounded borders, I mean corners",
+        "This is the end. This is the end of it.",
+        "These are nice, these are really nice.",
+        "It was good, it was very good.",
+        "",
+        "one",
+        "one two three",
+        "привет мир",
+        "cd ./a, then --all",
+    ];
+
+    #[test]
+    fn d1_stutters_off_delivers_every_acceptance_input_unchanged() {
+        for (n, input) in STUTTER_TABLE_INPUTS.iter().enumerate() {
+            let tag = format!("stutters-d1-{n}");
+            let (calls, _lines) = delivered_with_passes(
+                &tag,
+                input,
+                crate::rewrite::Resolution::Off,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert_eq!(inserted_text(&tag, &calls), *input, "{input:?}");
+        }
+    }
+
+    struct RecordingAnswer {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answer: &'static str,
+    }
+
+    impl crate::rewrite::Engine for RecordingAnswer {
+        fn rewrite(
+            &self,
+            transcript: &str,
+            _bias: &str,
+        ) -> Result<String, crate::rewrite::EngineError> {
+            self.seen.lock().unwrap().push(transcript.to_string());
+            Ok(self.answer.to_string())
+        }
+    }
+
+    #[test]
+    fn d2_a_running_engine_receives_the_corrected_transcript_and_its_answer_is_delivered() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "Maybe open the PRs for the changes, for the local changes.".to_string(),
+        ))));
+        runtime.skip_if_plain = false;
+        runtime.stutters = true;
+        runtime.spoken_quotes = true;
+        runtime.sentence_case = true;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(RecordingAnswer {
+            seen: std::sync::Arc::clone(&seen),
+            answer: "quote answer from the engine end quote",
+        }));
+        let take = take_for_recording("stutters-d2");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec!["Maybe open the PRs for the local changes."]
+        );
+        assert_eq!(
+            inserted_text("stutters-d2", &fake.calls()),
+            "quote answer from the engine end quote"
+        );
+    }
+
+    #[test]
+    fn d3_corrected_transcript_takes_the_quote_and_case_passes_in_order_after_other_outcomes() {
+        let input = "write the, the quote hello unquote.";
+        let expected = "Write the \"hello\".";
+        let outcomes: [(&str, crate::rewrite::Resolution, bool); 3] = [
+            ("d3-off", crate::rewrite::Resolution::Off, false),
+            (
+                "d3-unavailable",
+                crate::rewrite::Resolution::Unavailable("no engine".to_string()),
+                false,
+            ),
+            (
+                "d3-failed",
+                crate::rewrite::Resolution::Engine(Box::new(crate::rewrite::tests_support::Fake(
+                    Err("boom".to_string()),
+                ))),
+                false,
+            ),
+        ];
+        for (tag, rewrite, skip) in outcomes {
+            let (calls, _lines) =
+                delivered_with_passes(tag, input, rewrite, skip, true, true, true);
+            assert_eq!(inserted_text(tag, &calls), expected, "{tag}");
+        }
+
+        // `skip_if_plain` only skips a transcript with no Latin run, so the
+        // skipped case cannot carry an English stutter; the sentence-case pass
+        // still proves the corrected text takes the passes after this one.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (calls, _lines) = delivered_with_passes(
+            "d3-skipped",
+            "открой файл",
+            crate::rewrite::Resolution::Engine(Box::new(RecordingAnswer {
+                seen: std::sync::Arc::clone(&seen),
+                answer: "this must never be delivered",
+            })),
+            true,
+            true,
+            true,
+            true,
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "plain phrase reached the engine"
+        );
+        assert_eq!(inserted_text("d3-skipped", &calls), "Открой файл");
+    }
+
+    #[test]
+    fn d4_the_record_and_the_repetition_check_still_see_the_raw_transcript() {
+        let raw = "the, the, the";
+        let (mut runtime, journal, dir) = runtime_recording(raw, None, "stutters-d4");
+        runtime.stutters = true;
+        runtime.sentence_case = false;
+        let take = take_for_recording("stutters-d4");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        let Reply::Ok(text) = reply else {
+            panic!("expected a delivered reply, got {reply:?}");
+        };
+        assert!(text.contains("probably not speech"), "{text:?}");
+        let doc = only_record_in(&dir);
+        assert_eq!(doc["transcript"], raw);
+        assert!(
+            journalled(&journal)
+                .iter()
+                .any(|line| line == "delivering: the"),
+            "{:?}",
+            journalled(&journal)
+        );
+        let _cleanup = std::fs::remove_dir_all(&dir);
     }
 
     fn bias_scratch(tag: &str) -> std::path::PathBuf {

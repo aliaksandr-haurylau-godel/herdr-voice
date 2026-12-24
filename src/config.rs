@@ -121,6 +121,11 @@ pub struct Rewrite {
     /// spoken-quote pass (`rewrite::quotes`) before sentence-casing. Off by
     /// default; text an engine returned is never changed by it.
     pub spoken_quotes: bool,
+    /// Whether the transcript gets the stutter correction (`rewrite::stutters`)
+    /// before any rewrite engine and the spoken-quote and sentence-case passes.
+    /// Off by default; the engine receives the corrected transcript, and its
+    /// answer is never changed by this key.
+    pub stutters: bool,
 }
 
 impl Default for Stt {
@@ -160,6 +165,7 @@ impl Default for Rewrite {
             thinking: true,
             sentence_case: true,
             spoken_quotes: false,
+            stutters: false,
         }
     }
 }
@@ -471,6 +477,7 @@ mod tests {
         assert_eq!(defaults.rewrite.agent, "auto");
         assert!(defaults.rewrite.sentence_case);
         assert!(!defaults.rewrite.spoken_quotes);
+        assert!(!defaults.rewrite.stutters);
     }
 
     #[test]
@@ -490,6 +497,7 @@ mod tests {
         assert!(config.rewrite.thinking);
         assert!(config.rewrite.sentence_case);
         assert!(!config.rewrite.spoken_quotes);
+        assert!(!config.rewrite.stutters);
     }
 
     #[test]
@@ -521,6 +529,24 @@ mod tests {
         .unwrap();
         let loaded = load(Some(&directory));
         assert!(loaded.config.rewrite.spoken_quotes);
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
+    }
+
+    #[test]
+    fn stutters_is_off_by_default_and_can_be_switched_on() {
+        assert!(!Rewrite::default().stutters);
+        let directory = scratch("stutters-on");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[rewrite]\nstutters = true\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(loaded.config.rewrite.stutters);
         assert!(
             matches!(loaded.source, Source::File(_)),
             "got {:?}",

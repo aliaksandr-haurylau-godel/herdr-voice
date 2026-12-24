@@ -643,6 +643,30 @@ mod tests {
     }
 
     #[test]
+    fn the_stutters_key_is_listed_like_spoken_quotes_with_its_default() {
+        let rewrite = sections()
+            .into_iter()
+            .find(|x| x.name == "rewrite")
+            .unwrap();
+        let rendered = render_keys(&rewrite, None);
+        let line = |key: &str| {
+            rendered
+                .lines()
+                .find(|l| l.contains(key))
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            line("spoken_quotes").ends_with("= false  (default)"),
+            "{rendered}"
+        );
+        assert!(
+            line("stutters").ends_with("= false  (default)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn a_key_the_file_sets_shows_the_files_value_and_one_it_does_not_shows_its_default_marked() {
         let table: toml::Table = toml::from_str("[ui]\ntoasts = false\nblink_ms = 600\n").unwrap();
         let ui = sections().into_iter().find(|x| x.name == "ui").unwrap();
