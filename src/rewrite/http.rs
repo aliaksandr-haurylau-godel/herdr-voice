@@ -8,7 +8,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use crate::daemon::clean_transcript;
-use crate::http_failure::{body_note, Cause};
+use crate::http_failure::{body_note, excerpt, Cause};
 
 /// The markers that fence the transcript inside the `user` message. Named
 /// constants, not literals spelled out four times, so the prompt, the wrapper,
@@ -159,6 +159,20 @@ pub enum HttpError {
     Blank {
         url: String,
     },
+    /// The server stopped generating at its token limit, so the answer holds
+    /// only part of the rewrite. Delivering it would discard what the person
+    /// said.
+    CutOff {
+        url: String,
+        reason: String,
+    },
+    /// The server stopped generating for any other unfinished reason: an
+    /// unlisted or non-string `finish_reason`. Delivering the answer would
+    /// discard what the person said.
+    StoppedEarly {
+        url: String,
+        reason: String,
+    },
     /// The server refused, with a 4xx status, a request that carried
     /// `"reasoning_effort": "none"` because `[rewrite] thinking = false`. Kept
     /// apart from `Failed` so the message can name the key as a likely cause:
@@ -189,11 +203,67 @@ impl fmt::Display for HttpError {
                 f,
                 "{url:?} answered with an empty rewrite. Check your [rewrite] model"
             ),
+            #[expect(
+                clippy::use_debug,
+                reason = "the address and the server's reason are shown quoted and escaped"
+            )]
+            Self::CutOff { url, reason } => write!(
+                f,
+                "{url:?} cut its rewrite off (finish_reason {reason:?}). Raise the server's token \
+                 limit or context size"
+            ),
+            #[expect(
+                clippy::use_debug,
+                reason = "the address and the server's reason are shown quoted and escaped"
+            )]
+            Self::StoppedEarly { url, reason } => write!(
+                f,
+                "{url:?} stopped its rewrite early (finish_reason {reason:?}). Check your \
+                 [rewrite] model"
+            ),
         }
     }
 }
 
 impl std::error::Error for HttpError {}
+
+/// The finish reasons that end an answer whole, besides no reason at all.
+/// Any other reason is a server that stopped early.
+const WHOLE_FINISH_REASONS: [&str; 4] = ["stop", "eos", "eos_token", "stop_sequence"];
+
+/// The finish reasons that say the server ran out of tokens, whose message
+/// names what to raise.
+const LIMIT_FINISH_REASONS: [&str; 2] = ["length", "model_length"];
+
+/// The failure a choice's `finish_reason` is, or `None` when the answer ended
+/// whole. A missing, null or empty reason counts as whole, as does one of the
+/// normal stops in any letter case. A reason that is neither a string nor
+/// null is refused like an unlisted word, printed as its JSON. The reason is
+/// server-supplied text, so it is bounded like any other server text and
+/// printed escaped.
+fn finish_failure(url: &str, choice: Option<&serde_json::Value>) -> Option<HttpError> {
+    let reason = match choice.and_then(|choice| choice.get("finish_reason")) {
+        None | Some(serde_json::Value::Null) => return None,
+        Some(serde_json::Value::String(reason)) => excerpt(reason),
+        Some(other) => excerpt(&other.to_string()),
+    };
+    if reason.is_empty()
+        || WHOLE_FINISH_REASONS
+            .iter()
+            .any(|whole| reason.eq_ignore_ascii_case(whole))
+    {
+        return None;
+    }
+    let url = url.to_string();
+    if LIMIT_FINISH_REASONS
+        .iter()
+        .any(|limit| reason.eq_ignore_ascii_case(limit))
+    {
+        Some(HttpError::CutOff { url, reason })
+    } else {
+        Some(HttpError::StoppedEarly { url, reason })
+    }
+}
 
 impl HttpEngine {
     pub fn rewrite(&self, transcript: &str, bias: &str) -> Result<String, HttpError> {
@@ -251,25 +321,31 @@ impl HttpEngine {
                 detail: format!("{e}; {}", body_note(&text)),
             })?;
 
-        let content = parsed
-            .get("choices")
-            .and_then(|c| c.get(0))
+        let choice = parsed.get("choices").and_then(|c| c.get(0));
+        let content = choice
             .and_then(|c| c.get("message"))
             .and_then(|m| m.get("content"))
             .and_then(|c| c.as_str());
 
-        match content {
-            // A blank answer to a blank transcript loses nothing, so a silent take
-            // stays quiet.
-            Some(text) if clean_transcript(text).is_empty() => {
-                if clean_transcript(transcript).is_empty() {
-                    Ok(String::new())
-                } else {
-                    Err(HttpError::Blank {
-                        url: self.url.clone(),
-                    })
-                }
+        // A blank answer to a blank transcript loses nothing, so a silent take
+        // stays quiet whatever reason the server gave.
+        if let Some(text) = content {
+            if clean_transcript(text).is_empty() && clean_transcript(transcript).is_empty() {
+                return Ok(String::new());
             }
+        }
+
+        // Before the content is read: a cut-off reason is the more exact
+        // cause, and a partial or missing answer must not be mistaken for a
+        // blank or unreadable one.
+        if let Some(error) = finish_failure(&self.url, choice) {
+            return Err(error);
+        }
+
+        match content {
+            Some(text) if clean_transcript(text).is_empty() => Err(HttpError::Blank {
+                url: self.url.clone(),
+            }),
             Some(text) => Ok(text.trim().to_string()),
             None => Err(HttpError::Unreadable {
                 url: self.url.clone(),
@@ -301,6 +377,27 @@ pub(crate) mod tests_support {
         response_body: &'static str,
     ) -> (String, std::thread::JoinHandle<String>) {
         respond_once_with_status("200 OK", response_body)
+    }
+
+    /// Serves one 200 response with a single choice built from `content` and
+    /// `finish_reason`: each key is left out when its value is `None`, so a
+    /// test can tell a missing field from a null one. Leaked so the test
+    /// double, which takes a `'static` body, can serve it.
+    pub(crate) fn respond_once_with_choice(
+        content: Option<serde_json::Value>,
+        finish_reason: Option<serde_json::Value>,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        let mut message = serde_json::Map::new();
+        if let Some(content) = content {
+            message.insert("content".to_string(), content);
+        }
+        let mut choice = serde_json::Map::new();
+        choice.insert("message".to_string(), serde_json::Value::Object(message));
+        if let Some(reason) = finish_reason {
+            choice.insert("finish_reason".to_string(), reason);
+        }
+        let body = serde_json::json!({ "choices": [choice] }).to_string();
+        respond_once(Box::leak(body.into_boxed_str()))
     }
 
     /// The same double as `respond_once`, with the status line as a
@@ -368,7 +465,9 @@ pub(crate) mod tests_support {
 
 #[cfg(test)]
 mod tests {
-    use super::tests_support::{respond_once, respond_once_with_status, serve_once};
+    use super::tests_support::{
+        respond_once, respond_once_with_choice, respond_once_with_status, serve_once,
+    };
     use super::*;
     use std::net::TcpListener;
 
@@ -1098,6 +1197,80 @@ mod tests {
         );
         let message = error.to_string();
         assert!(!message.ends_with("could not read: "), "got {message}");
+        handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_finish_reason_that_is_not_a_string_is_refused_like_an_unlisted_word() {
+        for (value, printed) in [
+            (serde_json::json!(42), "\"42\""),
+            (serde_json::json!(true), "\"true\""),
+            (serde_json::json!(["stop"]), r#""[\"stop\"]""#),
+            (serde_json::json!({ "why": "no" }), r#""{\"why\":\"no\"}""#),
+        ] {
+            let (url, handle) =
+                respond_once_with_choice(Some(serde_json::json!("rewritten")), Some(value.clone()));
+            let engine = HttpEngine::new(url.clone(), String::new(), String::new());
+            let error = engine.rewrite("x", "").expect_err("must be refused");
+            assert!(
+                matches!(&error, HttpError::StoppedEarly { .. }),
+                "{value}: {error:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{url:?} stopped its rewrite early (finish_reason {printed}). Check your \
+                     [rewrite] model"
+                ),
+                "for {value}"
+            );
+            handle.join().expect("server thread");
+        }
+    }
+
+    #[test]
+    fn a_reason_in_a_message_is_escaped_onto_one_line() {
+        for (reason, printed) in [
+            ("ab\"ort\nnext", r#""ab\"ort next""#),
+            ("a\\b", r#""a\\b""#),
+            ("bell\u{7}", r#""bell\u{7}""#),
+        ] {
+            let (url, handle) = respond_once_with_choice(
+                Some(serde_json::json!("rewritten")),
+                Some(serde_json::json!(reason)),
+            );
+            let engine = HttpEngine::new(url.clone(), String::new(), String::new());
+            let error = engine.rewrite("x", "").expect_err("must be refused");
+            let message = error.to_string();
+            assert!(!message.contains('\n'), "for {reason:?}: {message:?}");
+            assert_eq!(
+                message,
+                format!(
+                    "{url:?} stopped its rewrite early (finish_reason {printed}). Check your \
+                     [rewrite] model"
+                ),
+                "for {reason:?}"
+            );
+            handle.join().expect("server thread");
+        }
+    }
+
+    #[test]
+    fn a_long_reason_is_cut_to_the_server_text_bound() {
+        let reason = "x".repeat(5000);
+        let (url, handle) = respond_once_with_choice(
+            Some(serde_json::json!("rewritten")),
+            Some(serde_json::json!(reason)),
+        );
+        let engine = HttpEngine::new(url, String::new(), String::new());
+        let message = engine
+            .rewrite("x", "")
+            .expect_err("must be refused")
+            .to_string();
+        assert!(
+            message.contains(&format!("finish_reason \"{}...\"", "x".repeat(300))),
+            "got {message}"
+        );
         handle.join().expect("server thread");
     }
 }

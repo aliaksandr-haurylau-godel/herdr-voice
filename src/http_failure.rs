@@ -124,7 +124,7 @@ fn explanation_from_bytes(bytes: &[u8]) -> String {
 /// space, because the message reaches the run journal and a toast, both of which
 /// are a single line. Characters, not bytes, are counted so that a Cyrillic body
 /// is never cut inside a character.
-fn excerpt(text: &str) -> String {
+pub(crate) fn excerpt(text: &str) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= EXPLANATION_CHARS {
         return flat;

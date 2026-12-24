@@ -2689,14 +2689,17 @@ mod tests {
     }
 
     /// One take through `transcribe` whose rewrite is a real `HttpEngine`
-    /// against a local endpoint answering 200 with `content`, with toasts and
-    /// records on and the plain-phrase skip off.
-    fn take_through_an_endpoint(tag: &str, transcript: &str, content: &str) -> EndpointTake {
-        let body = serde_json::json!({ "choices": [{ "message": { "content": content } }] });
-        // Leaked so the test double, which takes a `'static` body, can serve it.
-        let (url, _server) = crate::rewrite::http::tests_support::respond_once(Box::leak(
-            body.to_string().into_boxed_str(),
-        ));
+    /// against a local endpoint answering 200 with one choice built from
+    /// `content` and `finish_reason`, each key left out when its value is
+    /// `None`, with toasts and records on and the plain-phrase skip off.
+    fn take_through_an_endpoint(
+        tag: &str,
+        transcript: &str,
+        content: Option<serde_json::Value>,
+        finish_reason: Option<serde_json::Value>,
+    ) -> EndpointTake {
+        let (url, _server) =
+            crate::rewrite::http::tests_support::respond_once_with_choice(content, finish_reason);
         let (mut runtime, journal, dir) = runtime_recording(transcript, None, tag);
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
         runtime.deliverer = Box::new(fake.clone());
@@ -2717,6 +2720,56 @@ mod tests {
         }
     }
 
+    /// The text the take inserted into its pane, asserting that it inserted once.
+    fn inserted_text(tag: &str, calls: &[crate::delivery::tests_support::Call]) -> String {
+        let inserts: Vec<&str> = calls
+            .iter()
+            .filter_map(|call| match call {
+                crate::delivery::tests_support::Call::Insert(pane, text) if pane == "wJ:pE" => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(inserts.len(), 1, "{tag}: {calls:?}");
+        inserts[0].to_string()
+    }
+
+    /// The text of the take's one "Rewrite unavailable" toast, asserting that the
+    /// journal and the record carry the same text.
+    fn rewrite_failure_told<'a>(tag: &str, take: &'a EndpointTake) -> &'a str {
+        let toasts: Vec<&str> = take
+            .calls
+            .iter()
+            .filter_map(|call| match call {
+                crate::delivery::tests_support::Call::Notify(title, body)
+                    if title == "Rewrite unavailable" =>
+                {
+                    Some(body.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(toasts.len(), 1, "{tag}: {:?}", take.calls);
+        let told = toasts[0];
+        let notices: Vec<&String> = take
+            .journal
+            .iter()
+            .filter(|line| line.starts_with("rewrite unavailable: "))
+            .collect();
+        assert_eq!(
+            notices,
+            vec![&format!("rewrite unavailable: {told}")],
+            "{tag}"
+        );
+        assert_eq!(
+            take.record["rewrite"],
+            serde_json::json!({ "ran": false, "why": "failed", "detail": told }),
+            "{tag}"
+        );
+        told
+    }
+
     #[test]
     fn a_blank_http_rewrite_never_replaces_speech() {
         for (n, (content, expected)) in [
@@ -2730,14 +2783,11 @@ mod tests {
         .enumerate()
         {
             let tag = format!("endpoint-blank-{n}");
-            let mut calls = take_through_an_endpoint(&tag, "spawn worker tasks", content).calls;
-            calls.retain(|call| !matches!(call, crate::delivery::tests_support::Call::Notify(..)));
+            let take =
+                take_through_an_endpoint(&tag, "spawn worker tasks", Some(content.into()), None);
             assert_eq!(
-                calls,
-                vec![crate::delivery::tests_support::Call::Insert(
-                    "wJ:pE".into(),
-                    expected.into()
-                )],
+                inserted_text(&tag, &take.calls),
+                expected,
                 "the endpoint answered {content:?}"
             );
         }
@@ -2745,48 +2795,154 @@ mod tests {
 
     #[test]
     fn a_blank_http_rewrite_is_recorded_and_told_as_a_failure() {
-        let take = take_through_an_endpoint("endpoint-told", "spawn worker tasks", "  ");
-        let toasts: Vec<&str> = take
-            .calls
-            .iter()
-            .filter_map(|call| match call {
-                crate::delivery::tests_support::Call::Notify(title, body)
-                    if title == "Rewrite unavailable" =>
-                {
-                    Some(body.as_str())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(toasts.len(), 1, "{:?}", take.calls);
-        assert!(toasts[0].contains(&take.url), "the endpoint: {toasts:?}");
-        assert!(
-            toasts[0].contains("[rewrite] model"),
-            "the next step: {toasts:?}"
+        let take = take_through_an_endpoint(
+            "endpoint-told",
+            "spawn worker tasks",
+            Some("  ".into()),
+            None,
         );
-        let notices: Vec<&String> = take
-            .journal
-            .iter()
-            .filter(|line| line.starts_with("rewrite unavailable: "))
-            .collect();
-        assert_eq!(
-            notices,
-            vec![&format!("rewrite unavailable: {}", toasts[0])]
-        );
-        assert_eq!(
-            take.record["rewrite"],
-            serde_json::json!({ "ran": false, "why": "failed", "detail": toasts[0] })
-        );
+        let told = rewrite_failure_told("endpoint-told", &take);
+        assert!(told.contains(&take.url), "the endpoint: {told}");
+        assert!(told.contains("[rewrite] model"), "the next step: {told}");
+    }
+
+    #[test]
+    fn a_cut_off_http_rewrite_never_replaces_speech() {
+        for (n, reason) in ["length", "model_length"].into_iter().enumerate() {
+            let tag = format!("endpoint-cut-off-{n}");
+            let take = take_through_an_endpoint(
+                &tag,
+                "spawn worker tasks in parallel",
+                Some("Spawn worker".into()),
+                Some(reason.into()),
+            );
+            assert_eq!(
+                inserted_text(&tag, &take.calls),
+                "spawn worker tasks in parallel ",
+                "{tag}: the endpoint answered {reason:?}"
+            );
+            let told = format!(
+                "{:?} cut its rewrite off (finish_reason \"{reason}\"). Raise the server's token \
+                 limit or context size",
+                take.url
+            );
+            assert_eq!(rewrite_failure_told(&tag, &take), told);
+        }
+    }
+
+    #[test]
+    fn a_stopped_early_http_rewrite_never_replaces_speech() {
+        for (n, reason) in ["abort", "content_filter", "unlisted_word"]
+            .into_iter()
+            .enumerate()
+        {
+            let tag = format!("endpoint-stopped-{n}");
+            let take = take_through_an_endpoint(
+                &tag,
+                "spawn worker tasks in parallel",
+                Some("Spawn worker".into()),
+                Some(reason.into()),
+            );
+            assert_eq!(
+                inserted_text(&tag, &take.calls),
+                "spawn worker tasks in parallel ",
+                "{tag}: the endpoint answered {reason:?}"
+            );
+            let told = format!(
+                "{:?} stopped its rewrite early (finish_reason \"{reason}\"). Check your \
+                 [rewrite] model",
+                take.url
+            );
+            assert_eq!(rewrite_failure_told(&tag, &take), told);
+        }
+    }
+
+    #[test]
+    fn a_whole_http_rewrite_is_inserted_as_answered() {
+        let reasons: [Option<serde_json::Value>; 9] = [
+            None,
+            Some(serde_json::Value::Null),
+            Some("".into()),
+            Some("stop".into()),
+            Some("STOP".into()),
+            Some("eos".into()),
+            Some("eos_token".into()),
+            Some("Eos_Token".into()),
+            Some("stop_sequence".into()),
+        ];
+        for (n, reason) in reasons.into_iter().enumerate() {
+            let tag = format!("endpoint-whole-{n}");
+            let take = take_through_an_endpoint(
+                &tag,
+                "spawn worker tasks in parallel",
+                Some("Spawn worker tasks in parallel.".into()),
+                reason.clone(),
+            );
+            assert_eq!(
+                inserted_text(&tag, &take.calls),
+                "Spawn worker tasks in parallel. ",
+                "{tag}: finish_reason {reason:?}"
+            );
+            assert_eq!(
+                take.record["rewrite"],
+                serde_json::json!({ "ran": true, "text": "Spawn worker tasks in parallel." }),
+                "{tag}: finish_reason {reason:?}"
+            );
+            assert!(
+                !take
+                    .journal
+                    .iter()
+                    .any(|line| line.contains("rewrite unavailable")),
+                "{tag}: finish_reason {reason:?}: {:?}",
+                take.journal
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_off_http_rewrite_with_no_content_still_names_the_limit() {
+        let contents: [Option<serde_json::Value>; 4] = [
+            Some("".into()),
+            Some("  ".into()),
+            Some(serde_json::Value::Null),
+            None,
+        ];
+        for (n, content) in contents.into_iter().enumerate() {
+            let tag = format!("endpoint-cut-off-empty-{n}");
+            let take = take_through_an_endpoint(
+                &tag,
+                "spawn worker tasks in parallel",
+                content.clone(),
+                Some("length".into()),
+            );
+            assert_eq!(
+                inserted_text(&tag, &take.calls),
+                "spawn worker tasks in parallel ",
+                "{tag}: content {content:?}"
+            );
+            let told = format!(
+                "{:?} cut its rewrite off (finish_reason \"length\"). Raise the server's token \
+                 limit or context size",
+                take.url
+            );
+            assert_eq!(rewrite_failure_told(&tag, &take), told);
+        }
     }
 
     #[test]
     fn a_blank_http_rewrite_of_a_silent_take_stays_quiet() {
-        for (n, (transcript, content)) in [("", "  "), (" \n", ""), ("", "\u{0}")]
-            .into_iter()
-            .enumerate()
-        {
+        let cases: [(&str, &str, Option<serde_json::Value>); 6] = [
+            ("", "  ", None),
+            (" \n", "", None),
+            ("", "\u{0}", None),
+            ("", "  ", Some("length".into())),
+            ("", "\u{0}", Some("abort".into())),
+            ("", "", Some("stop".into())),
+        ];
+        for (n, (transcript, content, finish_reason)) in cases.into_iter().enumerate() {
             let tag = format!("endpoint-silent-{n}");
-            let take = take_through_an_endpoint(&tag, transcript, content);
+            let take =
+                take_through_an_endpoint(&tag, transcript, Some(content.into()), finish_reason);
             assert_eq!(take.calls, vec![], "{tag}: neither text nor toast");
             assert!(
                 !take
