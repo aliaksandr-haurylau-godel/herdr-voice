@@ -39,9 +39,9 @@ pub enum Rewrite {
 /// There is no timestamp field: the take's name begins with unix milliseconds and
 /// the file's own modification time says it again, so a third copy would be a
 /// third thing that can disagree. There is no delivered-text field either: the
-/// delivered text is `Ran`'s text, or the transcript after the sentence-case
-/// pass in every other case (the raw transcript when `[rewrite] sentence_case`
-/// is off).
+/// delivered text is `Ran`'s text, or the transcript after the spoken-quote
+/// pass when `[rewrite] spoken_quotes` is on and then the sentence-case pass
+/// when `[rewrite] sentence_case` is on (the raw transcript when both are off).
 pub fn document(take: &Path, transcript: &str, rewrite: &Rewrite) -> serde_json::Value {
     let rewrite = match rewrite {
         Rewrite::Ran { text } => serde_json::json!({ "ran": true, "text": text }),

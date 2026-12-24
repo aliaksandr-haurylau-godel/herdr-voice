@@ -11,6 +11,7 @@
 pub(crate) mod case;
 pub mod command;
 pub mod http;
+pub(crate) mod quotes;
 pub mod skip;
 
 pub trait Engine: Send + Sync {

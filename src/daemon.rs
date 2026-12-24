@@ -120,6 +120,8 @@ pub struct Runtime {
     pub skip_if_plain: bool,
     /// `[rewrite] sentence_case`, read once with the rest of the configuration.
     pub sentence_case: bool,
+    /// `[rewrite] spoken_quotes`, read once with the rest of the configuration.
+    pub spoken_quotes: bool,
     /// Whether the "rewrite unavailable" notice has already been given once
     /// in this daemon's lifetime — `Relaxed` is enough: the worst case under
     /// concurrent takes is two notices instead of one, not a correctness
@@ -1098,12 +1100,23 @@ fn transcribe_take(
     );
     let rewrite = resolve_rewrite(runtime, &text, bias);
     let transcript = text;
-    // The sentence-case pass is for text no rewrite engine produced: an
-    // engine's own answer is delivered exactly as it returned it.
+    // Both text passes are for text no rewrite engine produced: an engine's
+    // own answer is delivered exactly as it returned it. Spoken quote commands
+    // are converted before the sentence-case pass, which sees the quoted text.
     let text = match &rewrite {
         crate::record::Rewrite::Ran { text } => text.clone(),
-        _ if runtime.sentence_case => crate::rewrite::case::sentence_case(&transcript),
-        _ => transcript.clone(),
+        _ => {
+            let text = if runtime.spoken_quotes {
+                crate::rewrite::quotes::spoken_quotes(&transcript)
+            } else {
+                transcript.clone()
+            };
+            if runtime.sentence_case {
+                crate::rewrite::case::sentence_case(&text)
+            } else {
+                text
+            }
+        }
     };
 
     // Before the delivering line, for the reason that line gives about not
@@ -1571,6 +1584,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         rewrite,
         skip_if_plain: loaded.config.rewrite.skip_if_plain,
         sentence_case: loaded.config.rewrite.sentence_case,
+        spoken_quotes: loaded.config.rewrite.spoken_quotes,
         told: std::sync::atomic::AtomicBool::new(false),
         hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
         ptt: crate::ptt::Settings {
@@ -1767,6 +1781,7 @@ pub mod tests_support {
             rewrite: crate::rewrite::Resolution::Off,
             skip_if_plain: true,
             sentence_case: true,
+            spoken_quotes: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -1829,6 +1844,7 @@ mod tests {
             rewrite: crate::rewrite::Resolution::Off,
             skip_if_plain: true,
             sentence_case: true,
+            spoken_quotes: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -2131,6 +2147,7 @@ mod tests {
             rewrite: crate::rewrite::Resolution::Off,
             skip_if_plain: true,
             sentence_case: true,
+            spoken_quotes: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -3037,6 +3054,7 @@ mod tests {
             rewrite: crate::rewrite::Resolution::Off,
             skip_if_plain: true,
             sentence_case: true,
+            spoken_quotes: false,
             told: std::sync::atomic::AtomicBool::new(false),
             hold: std::sync::Mutex::new(crate::ptt::HoldState::Idle),
             ptt: crate::ptt::Settings {
@@ -3459,14 +3477,15 @@ mod tests {
     }
 
     /// One take through `transcribe` with the given recognised transcript, the
-    /// given rewrite resolution, and the two rewrite keys. Returns the delivery
-    /// fake's calls and the journal lines.
+    /// given rewrite resolution, and the three rewrite keys. Returns the
+    /// delivery fake's calls and the journal lines.
     fn delivered_with_casing(
         tag: &str,
         transcript: &str,
         rewrite: crate::rewrite::Resolution,
         skip_if_plain: bool,
         sentence_case: bool,
+        spoken_quotes: bool,
     ) -> (Vec<crate::delivery::tests_support::Call>, Vec<String>) {
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
         let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
@@ -3476,6 +3495,7 @@ mod tests {
         runtime.rewrite = rewrite;
         runtime.skip_if_plain = skip_if_plain;
         runtime.sentence_case = sentence_case;
+        runtime.spoken_quotes = spoken_quotes;
         let take = take_for_recording(tag);
         let (reply, reported) = transcribe(&runtime, &take, "");
         assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
@@ -3505,6 +3525,7 @@ mod tests {
             crate::rewrite::Resolution::Off,
             true,
             true,
+            false,
         );
         assert_eq!(
             calls,
@@ -3529,6 +3550,7 @@ mod tests {
             crate::rewrite::Resolution::Off,
             true,
             true,
+            false,
         );
         assert_eq!(
             inserted_text("c2", &calls),
@@ -3560,8 +3582,14 @@ mod tests {
         .enumerate()
         {
             let tag = format!("casing-c3-{n}");
-            let (calls, _lines) =
-                delivered_with_casing(&tag, input, crate::rewrite::Resolution::Off, true, true);
+            let (calls, _lines) = delivered_with_casing(
+                &tag,
+                input,
+                crate::rewrite::Resolution::Off,
+                true,
+                true,
+                false,
+            );
             assert_eq!(inserted_text(&tag, &calls), expected, "{input:?}");
         }
     }
@@ -3576,6 +3604,7 @@ mod tests {
             crate::rewrite::Resolution::Off,
             true,
             true,
+            false,
         );
         assert_eq!(inserted_text("c4", &calls), text);
     }
@@ -3609,6 +3638,7 @@ mod tests {
             )))),
             true,
             true,
+            false,
         );
         assert_eq!(inserted_text("c6-skip", &calls), "Открой файл");
 
@@ -3618,6 +3648,7 @@ mod tests {
             crate::rewrite::Resolution::Unavailable("no engine".to_string()),
             true,
             true,
+            false,
         );
         assert_eq!(inserted_text("c6-unavailable", &calls), " I think so");
     }
@@ -3644,8 +3675,14 @@ mod tests {
         .enumerate()
         {
             let tag = format!("casing-c7-off-{n}");
-            let (calls, _lines) =
-                delivered_with_casing(&tag, input, crate::rewrite::Resolution::Off, true, false);
+            let (calls, _lines) = delivered_with_casing(
+                &tag,
+                input,
+                crate::rewrite::Resolution::Off,
+                true,
+                false,
+                false,
+            );
             assert_eq!(inserted_text(&tag, &calls), input);
         }
 
@@ -3657,6 +3694,7 @@ mod tests {
             )))),
             true,
             false,
+            false,
         );
         assert_eq!(inserted_text("c7-skip", &calls), "открой файл");
 
@@ -3665,6 +3703,7 @@ mod tests {
             " i think so",
             crate::rewrite::Resolution::Unavailable("no engine".to_string()),
             true,
+            false,
             false,
         );
         assert_eq!(inserted_text("c7-unavailable", &calls), " i think so");
@@ -3675,6 +3714,7 @@ mod tests {
             crate::rewrite::Resolution::Engine(Box::new(crate::rewrite::tests_support::Fake(Err(
                 "the endpoint refused".to_string(),
             )))),
+            false,
             false,
             false,
         );
@@ -3733,6 +3773,74 @@ mod tests {
             })
             .collect();
         assert_eq!(delivered, vec!["I think so", "I think so"], "{calls:?}");
+    }
+
+    #[test]
+    fn q1_spoken_quotes_on_converts_the_transcript_before_delivery() {
+        let (calls, _lines) = delivered_with_casing(
+            "spoken-q1",
+            "Could we do the text as, quote, hello, meow, unquote.",
+            crate::rewrite::Resolution::Off,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(
+            inserted_text("q1", &calls),
+            "Could we do the text as, \"hello, meow\"."
+        );
+    }
+
+    #[test]
+    fn q2_spoken_quotes_off_delivers_the_transcript_unchanged() {
+        let (calls, _lines) = delivered_with_casing(
+            "spoken-q2",
+            "Could we do the text as, quote, hello, meow, unquote.",
+            crate::rewrite::Resolution::Off,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(
+            inserted_text("q2", &calls),
+            "Could we do the text as, quote, hello, meow, unquote."
+        );
+    }
+
+    #[test]
+    fn q3_an_engines_answer_is_delivered_untouched_with_spoken_quotes_on() {
+        let engine_text = "quote from the engine end quote";
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "quote hello meow unquote".to_string(),
+        ))));
+        runtime.skip_if_plain = false;
+        runtime.spoken_quotes = true;
+        runtime.sentence_case = true;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+            crate::rewrite::tests_support::Fake(Ok(engine_text.to_string())),
+        ));
+        let take = take_for_recording("spoken-q3");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(
+            inserted_text("q3", &fake.calls()),
+            "quote from the engine end quote"
+        );
+    }
+
+    #[test]
+    fn q4_spoken_quotes_runs_before_sentence_case() {
+        let (calls, _lines) = delivered_with_casing(
+            "spoken-q4",
+            "quote hello meow unquote.",
+            crate::rewrite::Resolution::Off,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(inserted_text("q4", &calls), "\"Hello meow\".");
     }
 
     fn bias_scratch(tag: &str) -> std::path::PathBuf {
