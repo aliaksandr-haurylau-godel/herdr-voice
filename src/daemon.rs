@@ -3352,6 +3352,21 @@ mod tests {
             .collect()
     }
 
+    /// Whether `path` holds the whole WAV its own RIFF header declares. The
+    /// recorder creates the file before writing its bytes, so its appearance
+    /// alone does not mean the take is complete.
+    #[cfg(unix)]
+    fn wav_is_complete(path: &std::path::Path) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        if bytes.len() < 8 || &bytes[..4] != b"RIFF" {
+            return false;
+        }
+        let size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        bytes.len() == 8 + size
+    }
+
     /// A recorder that hears one loud moment and stops — clears the silence
     /// floor, so a test can reach transcription and delivery.
     fn tone_recorder(tag: &str) -> Recorder {
@@ -8945,14 +8960,16 @@ mod tests {
     fn a_hold_over_a_wedged_herdr(
         tag: &str,
         wedged: &[&str],
+        notify_bound: std::time::Duration,
     ) -> (Vec<String>, std::time::Duration, bool) {
         let binary = crate::delivery::tests_support::herdr_that_hangs_on(tag, wedged);
         let (mut runtime, clock) =
             runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
-        runtime.deliverer = std::sync::Arc::new(
-            crate::delivery::HerdrDeliverer::with_binary(binary)
+        runtime.deliverer = std::sync::Arc::new(NotifyBoundDeliverer {
+            calls: crate::delivery::HerdrDeliverer::with_binary(binary.clone())
                 .with_bound(std::time::Duration::from_millis(200)),
-        );
+            notify: crate::delivery::HerdrDeliverer::with_binary(binary).with_bound(notify_bound),
+        });
         runtime.delivery_settings.toasts = true;
         let journal = std::sync::Arc::new(RecordingJournal::default());
         runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
@@ -8995,7 +9012,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hold_whose_delivery_times_out_ends_and_is_reported_once_naming_herdr() {
-        let (lines, took, accepted) = a_hold_over_a_wedged_herdr("hold-hang", &["pane"]);
+        let (lines, took, accepted) =
+            a_hold_over_a_wedged_herdr("hold-hang", &["pane"], crate::delivery::BOUND);
         let failures: Vec<&String> = lines
             .iter()
             .filter(|line| line.starts_with("delivery failed:"))
@@ -9017,7 +9035,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_hold_over_a_herdr_that_answers_nothing_still_ends_within_two_bounds() {
-        let (lines, took, accepted) = a_hold_over_a_wedged_herdr("hold-hang-all", &["*"]);
+        let (lines, took, accepted) = a_hold_over_a_wedged_herdr(
+            "hold-hang-all",
+            &["*"],
+            std::time::Duration::from_millis(200),
+        );
         assert!(
             lines
                 .iter()
@@ -9920,6 +9942,12 @@ mod tests {
         )))
     }
 
+    /// A process-wide instance number in every `FakePaneReader` directory, so
+    /// two readers that reuse a tag in one test process never share a path.
+    #[cfg(unix)]
+    static NEXT_FAKE_PANE_READER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
     /// Stands in for `herdr pane read` in the preview tests: records every
     /// call's argv, then prints the box file of the pane named by the read, or
     /// the default box, and exits 0. Removing the `ready` marker makes every
@@ -9938,8 +9966,9 @@ mod tests {
     #[cfg(unix)]
     impl FakePaneReader {
         fn new(tag: &str, default_box: &str) -> Self {
+            let instance = NEXT_FAKE_PANE_READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!(
-                "herdr-voice-fake-pane-reader-{tag}-{}",
+                "herdr-voice-fake-pane-reader-{tag}-{}-{instance}",
                 std::process::id()
             ));
             std::fs::remove_dir_all(&dir).unwrap_or_default();
@@ -9962,7 +9991,7 @@ mod tests {
             crate::script_fixture::write_executable(
                 &script,
                 &format!(
-                    "#!/bin/sh\n{{\nprintf '%s\\n' '--- call ---'\nprintf '%s\\n' \"$@\"\n}} >> {argv_q}\n\
+                    "#!/bin/sh\n{{\nprintf '%s\\n' '--- call ---'\nprintf '%s\\n' \"$@\"\nprintf '%s\\n' '--- call end ---'\n}} >> {argv_q}\n\
                      if [ -f {ready_q} ]; then\n  if [ -f {gate_q} ]; then\n    : > {started_q}\n    \
                      while [ -f {gate_q} ]; do sleep 0.02; done\n  fi\n  f={boxes_q}/\"$3\"\n  \
                      [ -f \"$f\" ] || f={default_q}\n  cat \"$f\"\n  exit 0\nfi\n\
@@ -10010,8 +10039,11 @@ mod tests {
         fn calls(&self) -> Vec<Vec<String>> {
             let text = std::fs::read_to_string(&self.argv).unwrap_or_default();
             text.split("--- call ---\n")
-                .filter(|chunk| !chunk.is_empty())
-                .map(|chunk| chunk.lines().map(str::to_string).collect())
+                .skip(1)
+                .filter_map(|chunk| {
+                    let args = chunk.strip_suffix("--- call end ---\n")?;
+                    Some(args.lines().map(str::to_string).collect())
+                })
                 .collect()
         }
     }
@@ -10020,6 +10052,65 @@ mod tests {
     impl Drop for FakePaneReader {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.dir).unwrap_or_default();
+        }
+    }
+
+    /// Marks a file as soon as a delivery call reaches this deliverer, before
+    /// delegating to the real one. A fixture whose child process may be killed
+    /// at the call bound cannot signal its own start before that bound expires.
+    #[cfg(unix)]
+    struct SignallingDeliverer {
+        started: std::path::PathBuf,
+        inner: crate::delivery::HerdrDeliverer,
+    }
+
+    #[cfg(unix)]
+    impl crate::delivery::Deliverer for SignallingDeliverer {
+        fn insert(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            std::fs::write(&self.started, b"started").expect("write marker");
+            self.inner.insert(pane, text)
+        }
+        fn submit(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.submit(pane, text)
+        }
+        fn notify(&self, title: &str, body: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.notify(title, body)
+        }
+        fn send_keys(
+            &self,
+            pane: &str,
+            keys: &[&str],
+        ) -> Result<(), crate::delivery::DeliveryError> {
+            self.inner.send_keys(pane, keys)
+        }
+    }
+
+    /// Sends `notify` through its own bound, so a toast that is not the wedged
+    /// call can start its herdr on a loaded machine while the calls under test
+    /// stay on the tight bound.
+    #[cfg(unix)]
+    struct NotifyBoundDeliverer {
+        calls: crate::delivery::HerdrDeliverer,
+        notify: crate::delivery::HerdrDeliverer,
+    }
+
+    #[cfg(unix)]
+    impl crate::delivery::Deliverer for NotifyBoundDeliverer {
+        fn insert(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.calls.insert(pane, text)
+        }
+        fn submit(&self, pane: &str, text: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.calls.submit(pane, text)
+        }
+        fn notify(&self, title: &str, body: &str) -> Result<(), crate::delivery::DeliveryError> {
+            self.notify.notify(title, body)
+        }
+        fn send_keys(
+            &self,
+            pane: &str,
+            keys: &[&str],
+        ) -> Result<(), crate::delivery::DeliveryError> {
+            self.calls.send_keys(pane, keys)
         }
     }
 
@@ -12029,18 +12120,19 @@ mod tests {
             std::process::id()
         ));
         std::fs::remove_file(&marker).unwrap_or_default();
-        let policy = format!("if [ \"$1\" = pane ]; then : > {marker:?}; sleep 30; fi");
+        let policy = "if [ \"$1\" = pane ]; then sleep 30; fi";
         let herdr =
-            crate::delivery::tests_support::RecordingHerdr::with_policy("preview-wedge", &policy);
+            crate::delivery::tests_support::RecordingHerdr::with_policy("preview-wedge", policy);
         let (engine, preview_calls) =
             crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
         let (mut runtime, clock) =
             runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
-        runtime.deliverer = std::sync::Arc::new(
-            herdr
+        runtime.deliverer = std::sync::Arc::new(SignallingDeliverer {
+            started: marker.clone(),
+            inner: herdr
                 .deliverer()
                 .with_bound(std::time::Duration::from_millis(200)),
-        );
+        });
         runtime.recognition = Ok(fake_recognition(Ok("fix the worklog entry")));
         let journal = std::sync::Arc::new(RecordingJournal::default());
         runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
@@ -12079,13 +12171,15 @@ mod tests {
             released.elapsed()
         );
         let lines = journal.0.lock().unwrap().clone();
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.starts_with("preview delivery failed:"))
-                .count(),
-            1,
-            "{lines:?}"
+        let preview_failures: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("preview delivery failed:"))
+            .collect();
+        assert_eq!(preview_failures.len(), 1, "{lines:?}");
+        assert!(
+            preview_failures[0].contains("did not answer within 200 milliseconds"),
+            "the preview call hit the send bound: {}",
+            preview_failures[0]
         );
         assert!(
             lines
@@ -12169,7 +12263,7 @@ mod tests {
         let (engine, _calls) =
             crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
         let rig = PreviewRig::new(
-            "preview-erase-prefix",
+            "preview-kept-prefix",
             "",
             false,
             false,
@@ -13069,6 +13163,9 @@ mod tests {
             .filter(|path| !first_takes.contains(path))
             .collect();
         assert_eq!(second.len(), 1, "{second:?}");
+        wait_until_ready("the recorder to finish writing the take", || {
+            wav_is_complete(&second[0])
+        });
         let bytes = std::fs::read(&second[0]).expect("read the take");
         assert_eq!(
             bytes.len(),
