@@ -77,6 +77,9 @@ the file.
 
 A rewrite model that reasons before it answers (some local models do by default) can take several seconds for a short transcript. For `[rewrite] engine = "http"`, set `thinking = false` in `[rewrite]` and the request carries `"reasoning_effort": "none"`; the default, `true`, sends no such field and the server decides. The field has been checked against LM Studio only; a server that does not accept it refuses the request, the take falls back to the text without the engine's rewrite (sentence-cased when `[rewrite] sentence_case` is on), and the message names this key — set it back to `true`.
 
+`[rewrite] spoken_quotes = true` turns a spoken "quote ... unquote" into quotation
+marks. English only.
+
 If you used this plugin before its id became `herdr-voice`, your bindings name
 an id that no longer exists and the keys do nothing. The daemon says so once
 when herdr starts it, naming the keys, and `setup` offers to repair them: it
