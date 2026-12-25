@@ -13,7 +13,8 @@ submitted for you.
 ## What it does
 
 - **Hold to talk.** Holding a key records; releasing it transcribes and inserts.
-  A separate toggle exists for long dictation.
+  A separate toggle exists for long dictation. With `[ptt] toggle = true` one press
+  starts a recording and the next one ends it.
 - **Knows the context.** The transcript is repaired using the target agent's own
   conversation, the repository's recently touched file names and the git branch, so
   technical terms and file names survive.
