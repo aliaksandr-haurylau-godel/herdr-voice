@@ -1814,8 +1814,8 @@ fn preview_has_text(runtime: &Runtime, pane: Option<&str>) -> bool {
 
 /// Asks the take's preview poller to stop, if one is running, and hands its
 /// handle back for `join_preview`. Called before the recorder is stopped, so
-/// the take ends at the key's release and no request starts on a take that is
-/// ending.
+/// the take ends at the key's release and no request is cleared to start on a
+/// take that is ending.
 fn request_preview_stop(runtime: &Runtime) -> Option<crate::preview::poller::Poller> {
     let mut held = runtime
         .poller
@@ -2687,7 +2687,7 @@ fn preview_erase_failed_line(
     let next = match mode {
         KeptEraseMode::Cancel => "the preview stays in the input box — press cancel to clear it",
         KeptEraseMode::Deliver => {
-            "the preview stays in the input box ahead of the delivered text — clear it by hand"
+            "the preview stays in the input box and any new text goes after it — clear it by hand"
         }
     };
     format!(
@@ -9222,7 +9222,7 @@ mod tests {
 
     #[test]
     fn a_hold_polls_paints_and_commits_through_the_preview_poller() {
-        // P1, P2, P3 and P4 through the daemon's hold path: the poller starts
+        // Through the daemon's hold path: the poller starts
         // when the hold goes live, polls the growing tail, commits a repeated
         // sentence, prompts with it next, and publishes committed plus tail.
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
@@ -9282,7 +9282,7 @@ mod tests {
         let seen = wait_for_preview_calls(&calls, 4);
         wait_preview_parked(&preview_clock, 5);
 
-        // P1: a 4 s hold was polled four times, each request no longer than
+        // A 4 s hold was polled four times, each request no longer than
         // the take had recorded when it was made.
         assert!(seen.len() >= 3, "{seen:?}");
         assert_eq!(seen[0].samples, 16_000);
@@ -9291,12 +9291,12 @@ mod tests {
         for call in seen.iter().take(3) {
             assert!(call.samples <= 64_000);
         }
-        // P2: empty first prompt, committed text after the commit.
+        // Empty first prompt, committed text after the commit.
         assert_eq!(seen[0].prompt, "");
         assert_eq!(seen[1].prompt, "");
         assert_eq!(seen[2].prompt, "spawn worker tasks in parallel.");
         assert_eq!(seen[3].prompt, "spawn worker tasks in parallel.");
-        // P3: committed values seen as prompts form a chain of prefixes.
+        // Committed values seen as prompts form a chain of prefixes.
         let prompts: Vec<&str> = seen.iter().map(|c| c.prompt.as_str()).collect();
         for pair in prompts.windows(2) {
             assert!(pair[1].starts_with(pair[0]), "{prompts:?}");
@@ -9328,7 +9328,7 @@ mod tests {
 
     #[test]
     fn a_preview_error_keeps_the_display_is_journalled_once_and_the_take_delivers() {
-        // P8 through the hold path: errors leave the last display text alone,
+        // Through the hold path: errors leave the last display text alone,
         // the poller recovers, the journal names the failure once per take,
         // and the final transcript still lands.
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
@@ -9425,7 +9425,7 @@ mod tests {
 
     #[test]
     fn ending_the_take_stops_the_poller_and_drops_the_answer_in_flight() {
-        // P6 through the hold path: `end_take` asks the poller to stop and
+        // Through the hold path: `end_take` asks the poller to stop and
         // joins it; the request that was in flight answers after the stop and
         // its text never reaches the display; nothing is delivered before the
         // join ends and no call starts afterwards.
@@ -9464,8 +9464,8 @@ mod tests {
         clock.advance(400);
         answer(&request("ptt", PANE_1), &recorder, &runtime);
         clock.advance(1_000);
-        // `stop_preview` takes the poller under its lock only after asking it
-        // to stop, so an empty slot means the stop request is out.
+        // `request_preview_stop` takes the poller under its lock only after
+        // asking it to stop, so an empty slot means the stop request is out.
         wait_until_ready("end_take to stop the poller", || {
             runtime.poller.lock().unwrap().is_none()
         });
@@ -9596,7 +9596,6 @@ mod tests {
 
     #[test]
     fn preview_off_sends_no_request_and_the_take_runs_as_before() {
-        // P7, the switch-off half.
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
         let (mut runtime, clock) = runtime_with_clock(fake.clone(), false);
         let journal = std::sync::Arc::new(RecordingJournal::default());
@@ -9647,7 +9646,7 @@ mod tests {
 
     #[test]
     fn preview_resolves_only_when_enabled_and_the_engine_is_http() {
-        // P7, the resolution half: only `[stt] engine = "http"` provides an
+        // Only `[stt] engine = "http"` provides an
         // engine; `command` and `candle` resolve none and report why once.
         let (preview, notice) =
             preview_runtime(&crate::config::Config::default(), Arc::new(StderrJournal));
@@ -9732,7 +9731,7 @@ mod tests {
 
     #[test]
     fn the_final_recording_is_the_same_bytes_with_preview_on_as_off() {
-        // P11 through the take path: recognition sees the same WAV bytes
+        // Through the take path: recognition sees the same WAV bytes
         // whether or not a preview poller was reading the take while it ran.
         let run = |tag: &str, preview_on: bool| -> (Vec<u8>, usize) {
             let fake = crate::delivery::tests_support::FakeDeliverer::ok();
@@ -9808,7 +9807,7 @@ mod tests {
 
     #[test]
     fn a_release_with_a_preview_request_in_flight_does_not_extend_the_take() {
-        // P6 and P11 together: the preview stop is asked for before the
+        // The preview stop is asked for before the
         // recorder stops, so audio that keeps arriving while `end_take` waits
         // for the in-flight answer does not enter the take.
         let take_with = |tag: &str, blocking: bool| -> (Vec<u8>, usize) {
@@ -11930,7 +11929,7 @@ mod tests {
                 );
             } else {
                 assert!(
-                    failed_erase[0].contains("ahead of the delivered text"),
+                    failed_erase[0].contains("any new text goes after it"),
                     "{failed_erase:?}"
                 );
             }

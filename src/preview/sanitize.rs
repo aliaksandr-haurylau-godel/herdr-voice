@@ -30,7 +30,7 @@ mod tests {
 
     #[test]
     fn control_characters_and_whitespace_runs_become_single_spaces() {
-        // P5: newlines, tabs, carriage returns and other control characters
+        // Newlines, tabs, carriage returns and other control characters
         // all reach the display as one space, with runs collapsed and ends
         // trimmed.
         assert_eq!(sanitize("\thello\tworld\r\n"), "hello world");

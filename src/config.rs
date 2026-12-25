@@ -269,10 +269,10 @@ pub(crate) struct Preview {
     /// `load`, which raises anything under `MIN_POLL_MS` to it.
     pub poll_ms: u64,
     /// How much uncommitted audio past the last commit one request carries
-    /// before the window is trimmed, in milliseconds: once the uncommitted
-    /// audio exceeds this, the request carries the last `tail_ms + overlap_ms`
-    /// of it instead, and never more than `tail_ms + overlap_ms` back from the
-    /// live edge. Read through `load`, which raises anything under
+    /// before the window is trimmed, in milliseconds. A request never reaches
+    /// further back from the live edge than `tail_ms + overlap_ms`, so
+    /// uncommitted audio past `tail_ms` first pushes out the overlap before
+    /// the commit. Read through `load`, which raises anything under
     /// `MIN_TAIL_MS` to it.
     pub tail_ms: u64,
     /// How much audio before the last commit a request re-sends with the
