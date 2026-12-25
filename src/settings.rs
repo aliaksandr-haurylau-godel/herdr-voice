@@ -696,6 +696,27 @@ mod tests {
     }
 
     #[test]
+    fn the_delivery_section_lists_stt_tags_the_way_it_lists_submit() {
+        let table: toml::Table = toml::from_str("[delivery]\nsubmit = true\n").unwrap();
+        let delivery = sections()
+            .into_iter()
+            .find(|x| x.name == "delivery")
+            .unwrap();
+        let rendered = render_keys(&delivery, Some(&table));
+        let line = |key: &str| {
+            rendered
+                .lines()
+                .find(|l| l.contains(&format!(". {key} ")))
+                .unwrap_or_else(|| panic!("no line for {key}: {rendered}"))
+                .to_string()
+        };
+        assert!(line("submit").contains("= true"), "{rendered}");
+        let tags = line("stt_tags");
+        assert!(tags.contains("= false"), "{rendered}");
+        assert!(tags.contains("(default)"), "{rendered}");
+    }
+
+    #[test]
     fn the_sections_menu_counts_the_keys_the_file_sets() {
         let table: toml::Table = toml::from_str("[ui]\ntoasts = false\n").unwrap();
         let rendered = render_sections(&sections(), Some(&table));

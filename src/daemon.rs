@@ -1044,6 +1044,15 @@ fn transcribe(runtime: &Runtime, take: &crate::capture::Take, bias: &str) -> (Re
     outcome
 }
 
+/// Recognition's answer as one line: control characters and whitespace runs
+/// become one space, and the ends are trimmed.
+fn clean_transcript(text: &str) -> String {
+    text.split(|c: char| c.is_control() || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn transcribe_take(
     runtime: &Runtime,
     take: &crate::capture::Take,
@@ -1063,8 +1072,12 @@ fn transcribe_take(
             )
         }
     };
+    // What the engine answered, cleaned before the repetition check, the
+    // rewrite step and the record read it: whisper-server starts each segment
+    // with a space, joins segments with a newline and ends with one, and
+    // delivered text must carry no whitespace the speaker did not ask for.
     let text = match engine.transcribe(&take.path, bias) {
-        Ok(text) => text,
+        Ok(text) => clean_transcript(&text),
         Err(why) => {
             return (
                 Reply::Error(format!(
@@ -1122,6 +1135,7 @@ fn transcribe_take(
     match crate::delivery::deliver(
         runtime.deliverer.as_ref(),
         runtime.delivery_settings.submit,
+        runtime.delivery_settings.stt_tags,
         take.agent.as_deref(),
         &take.target,
         &text,
@@ -1560,6 +1574,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         deliverer: Box::new(crate::delivery::HerdrDeliverer::new()),
         delivery_settings: crate::delivery::Settings {
             submit: loaded.config.delivery.submit,
+            stt_tags: loaded.config.delivery.stt_tags,
             toasts: loaded.config.ui.toasts,
         },
         journal: Box::new(StderrJournal),
@@ -1755,6 +1770,7 @@ pub mod tests_support {
             deliverer: Box::new(crate::delivery::tests_support::FakeDeliverer::ok()),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -1816,6 +1832,7 @@ mod tests {
             deliverer: Box::new(crate::delivery::tests_support::FakeDeliverer::ok()),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -2117,6 +2134,7 @@ mod tests {
             deliverer: Box::new(deliverer),
             delivery_settings: crate::delivery::Settings {
                 submit,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -2292,7 +2310,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flagged_transcript_is_delivered_unchanged_and_its_take_is_kept() {
+    fn a_flagged_transcript_is_delivered_and_its_take_is_kept() {
         let fake = crate::delivery::tests_support::FakeDeliverer::ok();
         let (runtime, take, _journal, dir) =
             runtime_flagging(REPEATED, "flag-kept", false, fake.clone());
@@ -2301,7 +2319,7 @@ mod tests {
             fake.calls()
                 .contains(&crate::delivery::tests_support::Call::Insert(
                     "wJ:pE".to_string(),
-                    REPEATED.to_string()
+                    format!("{REPEATED} ")
                 )),
             "{:?}",
             fake.calls()
@@ -2935,7 +2953,7 @@ mod tests {
             fake.calls(),
             vec![crate::delivery::tests_support::Call::Insert(
                 "w1:p2".into(),
-                "fix the worklog entry".into()
+                "fix the worklog entry ".into()
             )]
         );
     }
@@ -2969,7 +2987,7 @@ mod tests {
             fake.calls(),
             vec![crate::delivery::tests_support::Call::Insert(
                 "w1:p2".into(),
-                "fix the worklog entry".into()
+                "fix the worklog entry ".into()
             )]
         );
     }
@@ -2992,7 +3010,10 @@ mod tests {
             text.contains("could not deliver to w1:p2 (pane_not_found)"),
             "got {text:?}"
         );
-        assert!(text.contains("text: fix the worklog entry"), "got {text:?}");
+        assert!(
+            text.ends_with("text: fix the worklog entry"),
+            "the failed reply carries the text without the added space: {text:?}"
+        );
         let path = text
             .split("kept at ")
             .nth(1)
@@ -3022,6 +3043,7 @@ mod tests {
             deliverer: Box::new(fake),
             delivery_settings: crate::delivery::Settings {
                 submit: false,
+                stt_tags: false,
                 toasts: false,
             },
             journal: Box::new(StderrJournal),
@@ -3300,7 +3322,7 @@ mod tests {
                 c,
                 crate::delivery::tests_support::Call::Insert(pane, text)
                     if pane == "w1:p2"
-                        && text == "rewritten text with plenty of words so the skip heuristic never applies here"
+                        && text == "rewritten text with plenty of words so the skip heuristic never applies here "
             )),
             "got {:?}",
             fake.calls()
@@ -3330,7 +3352,7 @@ mod tests {
         assert!(
             fake.calls().iter().all(|c| !matches!(
                 c,
-                crate::delivery::tests_support::Call::Insert(_, text) if text != "fix the worklog entry"
+                crate::delivery::tests_support::Call::Insert(_, text) if text != "fix the worklog entry "
             )),
             "got {:?}",
             fake.calls()
@@ -3361,7 +3383,7 @@ mod tests {
         assert!(
             fake.calls().iter().any(|c| matches!(
                 c,
-                crate::delivery::tests_support::Call::Insert(_, text) if text == "fix the worklog entry"
+                crate::delivery::tests_support::Call::Insert(_, text) if text == "fix the worklog entry "
             )),
             "got {:?}",
             fake.calls()
@@ -3394,7 +3416,7 @@ mod tests {
         assert!(
             fake.calls().iter().any(|c| matches!(
                 c,
-                crate::delivery::tests_support::Call::Insert(_, text) if text == "fix the worklog entry"
+                crate::delivery::tests_support::Call::Insert(_, text) if text == "fix the worklog entry "
             )),
             "got {:?}",
             fake.calls()
@@ -3443,7 +3465,7 @@ mod tests {
             fake.calls(),
             vec![crate::delivery::tests_support::Call::Insert(
                 "w1:p2".into(),
-                "открой файл".into()
+                "открой файл ".into()
             )]
         );
     }
@@ -3467,6 +3489,8 @@ mod tests {
             vec!["init", "-q"],
             vec!["config", "user.email", "test@example.invalid"],
             vec!["config", "user.name", "Test"],
+            // A machine-wide `core.hooksPath` would run its hooks on this commit.
+            vec!["config", "core.hooksPath", ".git/hooks"],
         ] {
             let status = std::process::Command::new("git")
                 .current_dir(dir)
@@ -5949,7 +5973,7 @@ mod tests {
             fake.calls().iter().any(|call| matches!(
                 call,
                 crate::delivery::tests_support::Call::Insert(_, text)
-                    if text == "fix the worklog entry"
+                    if text == "fix the worklog entry "
             )),
             "the transcript is delivered unrewritten: {:?}",
             fake.calls()
@@ -6128,5 +6152,471 @@ mod tests {
         for command in ["dictate", "ptt", "cancel"] {
             assert!(wants_context_note(command), "{command}");
         }
+    }
+
+    /// The whisper-server answer from the measured cause: each segment starts
+    /// with a space, segments are joined by a newline, and the whole ends in a
+    /// newline.
+    const MEASURED_ENGINE_ANSWER: &str = " first part\n second part.\n";
+
+    #[test]
+    fn an_engine_answer_with_edge_and_embedded_whitespace_is_delivered_cleaned() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            MEASURED_ENGINE_ANSWER.to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        let take = take_for_recording("whitespace-engine");
+        let (reply, reported) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(reported, Reported::No);
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "first part second part. ".into()
+            )]
+        );
+    }
+
+    /// A rewrite engine that keeps what it was handed, so a test can assert on
+    /// the text the rewrite step actually read.
+    struct RecordingRewrite(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl crate::rewrite::Engine for RecordingRewrite {
+        fn rewrite(
+            &self,
+            transcript: &str,
+            _bias: &str,
+        ) -> Result<String, crate::rewrite::EngineError> {
+            self.0.lock().unwrap().push(transcript.to_string());
+            Ok(transcript.to_string())
+        }
+    }
+
+    #[test]
+    fn the_cleaned_transcript_is_what_the_rewrite_step_reads() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            MEASURED_ENGINE_ANSWER.to_string(),
+        ))));
+        runtime.skip_if_plain = false;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(RecordingRewrite(
+            std::sync::Arc::clone(&seen),
+        )));
+        let take = take_for_recording("whitespace-rewrite");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(*seen.lock().unwrap(), vec!["first part second part."]);
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "first part second part. ".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn the_cleaned_transcript_is_what_the_record_holds() {
+        let (runtime, _journal, dir) =
+            runtime_recording(MEASURED_ENGINE_ANSWER, None, "whitespace-record");
+        let take = take_for_recording("whitespace-record");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        let doc = only_record_in(&dir);
+        assert_eq!(doc["transcript"], "first part second part.");
+        let _cleanup = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cleaned_transcript_is_what_the_repetition_check_reads() {
+        // Control characters between the words are whitespace the cleaning
+        // collapses; only then is this three copies of one word, which the
+        // repetition check must flag.
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "no\x01no\x01no".to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        let take = take_for_recording("whitespace-repeat");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        let text = match reply {
+            Reply::Ok(text) => text,
+            Reply::Error(other) => {
+                panic!("expected a delivered reply, got Error({other:?})")
+            }
+        };
+        assert!(text.contains("probably not speech"), "got {text:?}");
+        assert!(
+            journalled(&journal)
+                .iter()
+                .any(|line| line.starts_with("probably not speech:")),
+            "{:?}",
+            journalled(&journal)
+        );
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "no no no ".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_whitespace_only_answer_puts_nothing_in_the_pane_and_ends_as_delivered() {
+        for (tag, submit, agent) in [
+            ("blank-insert", false, None),
+            ("blank-submit", true, Some("claude")),
+        ] {
+            for (n, answer) in ["\n", " \t \n"].into_iter().enumerate() {
+                let take_tag = format!("{tag}-{n}");
+                let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+                let (mut runtime, _journal) = runtime_reading_back(fake.clone(), true);
+                runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                    answer.to_string()
+                ))));
+                runtime.rewrite = crate::rewrite::Resolution::Off;
+                runtime.delivery_settings.submit = submit;
+                let dir = records_dir(&take_tag);
+                std::fs::create_dir_all(&dir).expect("create takes dir");
+                std::fs::write(dir.join("1789729477005-4242-1.wav"), b"audio").expect("write take");
+                runtime.takes = dir.clone();
+                let mut take = take_for_recording(&take_tag);
+                take.agent = agent.map(str::to_string);
+                let (reply, reported) = transcribe(&runtime, &take, "");
+                assert!(
+                    matches!(&reply, Reply::Ok(text) if text.contains("delivered to wJ:pE")),
+                    "{take_tag}: {reply:?}"
+                );
+                assert_eq!(reported, Reported::No, "{take_tag}");
+                assert!(
+                    fake.calls().is_empty(),
+                    "{take_tag}: nothing may reach herdr: {:?}",
+                    fake.calls()
+                );
+                assert!(
+                    !take.path.exists(),
+                    "{take_tag}: a delivered take's recording goes"
+                );
+                let _cleanup = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_text_including_non_ascii_is_delivered_with_only_the_added_space() {
+        for (n, (answer, expected)) in [
+            ("привет мир", "привет мир "),
+            (" Привет, мир!\n", "Привет, мир! "),
+            ("x=1, y=2", "x=1, y=2 "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                answer.to_string()
+            ))));
+            runtime.rewrite = crate::rewrite::Resolution::Off;
+            let take = take_for_recording(&format!("ordinary-text-{n}"));
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+            assert_eq!(
+                fake.calls(),
+                vec![crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    expected.to_string()
+                )],
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_takes_in_one_pane_are_each_inserted_with_one_space() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        for (n, answer) in ["Whatever.", "Next one."].into_iter().enumerate() {
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                answer.to_string()
+            ))));
+            let take = take_for_recording(&format!("stacked-takes-{n}"));
+            let (reply, reported) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+            assert_eq!(reported, Reported::No);
+        }
+        let calls = fake.calls();
+        assert_eq!(
+            calls,
+            vec![
+                crate::delivery::tests_support::Call::Insert("wJ:pE".into(), "Whatever. ".into()),
+                crate::delivery::tests_support::Call::Insert("wJ:pE".into(), "Next one. ".into()),
+            ]
+        );
+        let concatenated: String = calls
+            .iter()
+            .filter_map(|call| match call {
+                crate::delivery::tests_support::Call::Insert(_, text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(concatenated, "Whatever. Next one. ");
+    }
+
+    #[test]
+    fn a_submitted_take_carries_the_cleaned_text_with_no_added_space() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            MEASURED_ENGINE_ANSWER.to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        runtime.delivery_settings.submit = true;
+        let mut take = take_for_recording("whitespace-submit");
+        take.agent = Some("claude".to_string());
+        let (reply, reported) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(reported, Reported::No);
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Submit(
+                "wJ:pE".into(),
+                "first part second part.".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn the_record_and_the_delivering_line_hold_the_text_without_the_added_space() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
+        let dir = records_dir("space-record-journal");
+        let _cleanup = std::fs::remove_dir_all(&dir);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            MEASURED_ENGINE_ANSWER.to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        runtime.records = Some(crate::record::Records::new(dir.clone()));
+        let take = take_for_recording("space-record-journal");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "first part second part. ".into()
+            )]
+        );
+        let doc = only_record_in(&dir);
+        assert_eq!(doc["transcript"], "first part second part.");
+        assert!(
+            journalled(&journal)
+                .iter()
+                .any(|line| line == "delivering: first part second part."),
+            "{:?}",
+            journalled(&journal)
+        );
+        let _cleanup = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_deliverys_reply_carries_the_cleaned_text_without_the_added_space() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::failing(
+            crate::delivery::DeliveryError::Rejected("pane_not_found".into()),
+        );
+        let (mut runtime, _journal) = runtime_reading_back(fake, false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            MEASURED_ENGINE_ANSWER.to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        let take = take_for_recording("whitespace-failed-reply");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        let Reply::Error(text) = reply else {
+            panic!("expected a failed delivery, got {reply:?}");
+        };
+        assert!(
+            text.ends_with("text: first part second part."),
+            "the failed reply carries the cleaned text without the added space: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_rewrite_engines_text_is_followed_by_exactly_one_space() {
+        for (n, (engine_text, expected)) in [
+            ("rewritten words.", "rewritten words. "),
+            ("rewritten words.\n", "rewritten words. "),
+            ("rewritten words.  ", "rewritten words. "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                "spawn worker tasks in parallel".to_string(),
+            ))));
+            runtime.skip_if_plain = false;
+            runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+                crate::rewrite::tests_support::Fake(Ok(engine_text.to_string())),
+            ));
+            let take = take_for_recording(&format!("rewrite-space-{n}"));
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+            assert_eq!(
+                fake.calls(),
+                vec![crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    expected.to_string()
+                )],
+                "{engine_text:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewrite_command_whose_answer_ends_in_whitespace_gets_one_space() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "spawn worker tasks in parallel".to_string(),
+        ))));
+        runtime.skip_if_plain = false;
+        runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+            crate::rewrite::command::CommandEngine::new(vec![
+                "sh".into(),
+                "-c".into(),
+                "printf 'fixed words.  \\n'".into(),
+            ]),
+        ));
+        let take = take_for_recording("rewrite-command-space");
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "fixed words. ".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn stt_tags_wrap_the_delivered_text_for_both_insert_and_submit() {
+        for (tag, submit, expected) in [
+            (
+                "insert",
+                false,
+                crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    "<stt>fix the header</stt> ".into(),
+                ),
+            ),
+            (
+                "submit",
+                true,
+                crate::delivery::tests_support::Call::Submit(
+                    "wJ:pE".into(),
+                    "<stt>fix the header</stt>".into(),
+                ),
+            ),
+        ] {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                "fix the header".to_string(),
+            ))));
+            runtime.rewrite = crate::rewrite::Resolution::Off;
+            runtime.delivery_settings.submit = submit;
+            runtime.delivery_settings.stt_tags = true;
+            let mut take = take_for_recording(&format!("stt-tags-{tag}"));
+            take.agent = Some("claude".to_string());
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{tag}: {reply:?}");
+            assert_eq!(fake.calls(), vec![expected], "{tag}");
+        }
+    }
+
+    #[test]
+    fn stt_tags_wrap_a_rewrite_engines_answer_untouched_inside_the_tags() {
+        for (n, (engine_text, expected)) in [
+            ("Fixed  the header!", "<stt>Fixed  the header!</stt> "),
+            ("Fixed  the header!\n", "<stt>Fixed  the header!</stt> "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+            let (mut runtime, _journal) = runtime_reading_back(fake.clone(), false);
+            runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+                "spawn worker tasks in parallel".to_string(),
+            ))));
+            runtime.skip_if_plain = false;
+            runtime.rewrite = crate::rewrite::Resolution::Engine(Box::new(
+                crate::rewrite::tests_support::Fake(Ok(engine_text.to_string())),
+            ));
+            runtime.delivery_settings.stt_tags = true;
+            let mut take = take_for_recording(&format!("stt-tags-rewrite-{n}"));
+            take.agent = Some("claude".to_string());
+            let (reply, _) = transcribe(&runtime, &take, "");
+            assert!(matches!(reply, Reply::Ok(_)), "{engine_text:?}: {reply:?}");
+            assert_eq!(
+                fake.calls(),
+                vec![crate::delivery::tests_support::Call::Insert(
+                    "wJ:pE".into(),
+                    expected.to_string()
+                )],
+                "{engine_text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_record_the_delivering_line_and_the_failed_reply_hold_the_text_without_stt_tags() {
+        let dir = records_dir("stt-tags-record-journal");
+        let _cleanup = std::fs::remove_dir_all(&dir);
+        let fake = crate::delivery::tests_support::FakeDeliverer::failing(
+            crate::delivery::DeliveryError::Rejected("pane_not_found".into()),
+        );
+        let (mut runtime, journal) = runtime_reading_back(fake.clone(), false);
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::Fake(Ok(
+            "fix the header".to_string(),
+        ))));
+        runtime.rewrite = crate::rewrite::Resolution::Off;
+        runtime.records = Some(crate::record::Records::new(dir.clone()));
+        runtime.delivery_settings.stt_tags = true;
+        let mut take = take_for_recording("stt-tags-record-journal");
+        take.agent = Some("claude".to_string());
+        let (reply, _) = transcribe(&runtime, &take, "");
+        assert_eq!(
+            fake.calls(),
+            vec![crate::delivery::tests_support::Call::Insert(
+                "wJ:pE".into(),
+                "<stt>fix the header</stt> ".into()
+            )]
+        );
+        let doc = only_record_in(&dir);
+        assert_eq!(doc["transcript"], "fix the header");
+        let lines = journalled(&journal);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "delivering: fix the header"),
+            "{lines:?}"
+        );
+        let Reply::Error(text) = reply else {
+            panic!("expected a failed delivery, got {reply:?}");
+        };
+        assert!(text.ends_with("text: fix the header"), "{text:?}");
+        assert!(!text.contains("<stt>"), "{text:?}");
+        let _cleanup = std::fs::remove_dir_all(&dir);
     }
 }

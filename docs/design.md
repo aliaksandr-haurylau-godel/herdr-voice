@@ -203,13 +203,17 @@ interchangeable engines:
 A short phrase containing neither foreign terms nor names from the context skips
 this stage, so trivial dictation is not delayed by a round trip.
 
-If no engine is available, the transcript is inserted unchanged and the user is
+If no engine is available, the transcript is inserted without a rewrite and the user is
 told once, not on every take.
 
 ### Delivery
 
 The text is **inserted** into the pane's input box and not submitted, which allows
 several takes to be stacked and edited before sending. Submitting is opt-in.
+
+Speech engines put whitespace of their own around and between segments, so recognition's answer becomes one line first: control characters and whitespace runs turn into one space, and the ends are trimmed. The repetition check, the rewrite and the take's record all read that cleaned transcript. An inserted text is followed by exactly one space, which keeps two stacked takes apart; a submitted one is not. A take whose text is empty makes no insert or submit call.
+
+With `[delivery] stt_tags = true` the delivered text is wrapped as `<stt>fix the header</stt>`, inserted or submitted, so a model knows the words came from speech recognition and may be misheard. Only a pane that had an agent when the take began gets the tags, because a shell reads `<stt>` as a redirect. An inserted take's space stays outside them. The take's record, the journal and a failed delivery's reply hold the text without them. The key is off by default.
 
 A take that was delivered keeps neither its recording nor what the two text
 stages produced, unless `[record] transcripts` says so. A take that ended some
@@ -460,6 +464,7 @@ toasts = true
 
 [delivery]
 submit = false
+stt_tags = false          # wrap text for an agent in <stt> ... </stt>
 
 [record]
 transcripts = false       # keep each take's transcript and rewrite on disk
@@ -486,7 +491,7 @@ one exception: a take whose transcript is one phrase repeated keeps its recordin
 (section 4, "Delivery"). Otherwise its recording is removed once the text has been
 delivered, and no transcript is written anywhere. Switched on, each finished take keeps its recording and writes
 one file beside it — `<state>/takes/<the take's name>.json`, the same name the
-recording already has — holding the transcript recognition returned, the text the
+recording already has — holding the cleaned transcript (section 4, "Delivery"), the text the
 rewrite returned, and which of five things the rewrite did: ran, was switched off,
 was skipped as a plain phrase, was unavailable, or was called and failed.
 
