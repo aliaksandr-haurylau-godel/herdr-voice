@@ -18,7 +18,8 @@ submitted for you.
   conversation, the repository's recently touched file names and the git branch, so
   technical terms and file names survive.
 - **Inserts, never sends.** The text lands in the input box. Stack several takes,
-  edit them, send when you are ready.
+  edit them, send when you are ready. With `[delivery] stt_tags = true` the text is
+  wrapped in `<stt>...</stt>`, so the agent knows it was spoken.
 - **Swappable engines.** Speech recognition runs locally by default, or through any
   Whisper-compatible endpoint, or through a command you name. The rewrite stage uses
   a coding-agent command-line tool found in `PATH`, an OpenAI-compatible endpoint, or
