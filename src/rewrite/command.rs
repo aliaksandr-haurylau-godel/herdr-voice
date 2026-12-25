@@ -92,8 +92,8 @@ impl fmt::Display for CommandError {
             CommandError::TimedOut { program, bound } => write!(
                 f,
                 "{program:?} did not finish within {}, so it was stopped and the transcript \
-                 was delivered unrewritten. Run the command by hand on a transcript to see \
-                 where it stops",
+                 was delivered without the engine's rewrite. Run the command by hand on a \
+                 transcript to see where it stops",
                 crate::http_failure::bound_text(*bound)
             ),
             CommandError::Silent { program } => write!(

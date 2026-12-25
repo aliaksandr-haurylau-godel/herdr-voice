@@ -26,6 +26,14 @@ pub struct Hold {
     pub last_poke: Stamp,
     /// How many repeats arrived. For the journal only.
     pub pokes: u32,
+    /// Toggle mode: when the second press that ended this recording arrived.
+    /// `None` while it is still recording, and in hold mode. The span from
+    /// `began` to this stamp is reported as the recording's length.
+    pub end_press: Option<Stamp>,
+    /// Toggle mode: `cancel` asked for this recording to be thrown away. The
+    /// watcher discards it; while the device is still opening, the mark waits
+    /// here until `begin_toggle_take` promotes the hold to `Ending`.
+    pub cancelled: bool,
 }
 
 /// Where a hold is in its life.
@@ -54,6 +62,10 @@ pub enum HoldState {
     /// The repeats stopped. The recording is being stopped and the take run
     /// through the pipeline. A take of this mechanism still exists.
     Ending(Hold),
+    /// Toggle mode only: no take exists, and the stamp of the last `ptt`
+    /// request is remembered. Repeats of the press that ended the last take
+    /// keep moving it; a request at least `release_ms` later is a new press.
+    Settled(Stamp),
 }
 
 /// Two readers for the tests, which assert on the hold without caring which of
@@ -66,15 +78,15 @@ impl HoldState {
     /// The hold itself, at whatever stage it has reached.
     pub fn hold(&self) -> Option<&Hold> {
         match self {
-            HoldState::Idle => None,
-            HoldState::Opening(hold) | HoldState::Live(hold) | HoldState::Ending(hold) => {
-                Some(hold)
-            }
+            Self::Idle | Self::Settled(_) => None,
+            Self::Opening(hold) | Self::Live(hold) | Self::Ending(hold) => Some(hold),
         }
     }
 
+    /// Whether this mechanism owns no take. A `Settled` state owns none: it
+    /// only remembers the press stamp.
     pub fn is_idle(&self) -> bool {
-        matches!(self, HoldState::Idle)
+        matches!(self, Self::Idle | Self::Settled(_))
     }
 }
 
@@ -82,6 +94,78 @@ impl HoldState {
 pub struct Settings {
     pub release_ms: u64,
     pub min_hold_ms: u64,
+    /// Tap to toggle: one press starts a recording and the next ends it,
+    /// instead of a hold ending when its repeats stop.
+    pub toggle: bool,
+}
+
+/// What a `ptt` request means in toggle mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Press {
+    /// No take exists and the previous press is old enough: start recording.
+    Start,
+    /// A repeat of the press that is recording: move its stamp, start nothing.
+    Repeat,
+    /// A new press while a recording runs (or its device opens): end it.
+    End,
+    /// A repeat of the press that ended the last take: move its stamp, start
+    /// nothing.
+    Ignore,
+    /// A new press while the last take is still in its pipeline: refuse it.
+    Busy,
+    /// A new press while a cancelled recording has not been cleaned up yet:
+    /// refuse it and start nothing.
+    Cancelling,
+}
+
+/// What a toggle-mode `ptt` request at `now` means.
+///
+/// Requests less than `release_ms` after the previous one are repeats of the
+/// same press; a request `release_ms` or more after it is a new press. A
+/// recording runs until such a new press ends it, and the repeats of that
+/// ending press still belong to it after the take has landed.
+pub(crate) fn toggle_press(now: Stamp, state: &HoldState, settings: &Settings) -> Press {
+    let gap_passed = |last: Stamp| now.saturating_sub(last) >= settings.release_ms;
+    match state {
+        HoldState::Idle => Press::Start,
+        HoldState::Settled(last) => {
+            if gap_passed(*last) {
+                Press::Start
+            } else {
+                Press::Ignore
+            }
+        }
+        HoldState::Opening(hold) | HoldState::Live(hold) => {
+            if hold.cancelled {
+                if gap_passed(hold.last_poke) {
+                    Press::Cancelling
+                } else {
+                    Press::Ignore
+                }
+            } else if hold.end_press.is_some() {
+                if gap_passed(hold.last_poke) {
+                    Press::Busy
+                } else {
+                    Press::Ignore
+                }
+            } else if gap_passed(hold.last_poke) {
+                Press::End
+            } else {
+                Press::Repeat
+            }
+        }
+        HoldState::Ending(hold) => {
+            if gap_passed(hold.last_poke) {
+                if hold.cancelled {
+                    Press::Cancelling
+                } else {
+                    Press::Busy
+                }
+            } else {
+                Press::Ignore
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,16 +191,33 @@ pub enum Decision {
 /// impossible span releases with `held_ms` of zero and is reported, not thrown
 /// away.
 pub fn decide(now: Stamp, state: &HoldState, settings: &Settings) -> Decision {
+    if settings.toggle {
+        // A toggle recording has no deadline: it runs until a new press ends
+        // it. The request thread marks that end by moving the state to
+        // `Ending` and waking the watcher, which is the only thing the watcher
+        // acts on here. No minimum hold applies, so a take is never discarded
+        // as too short.
+        return match state {
+            HoldState::Ending(hold) => {
+                let ended_at = hold.end_press.unwrap_or(hold.last_poke);
+                Decision::Release {
+                    held_ms: ended_at.saturating_sub(hold.began),
+                }
+            }
+            _ => Decision::Idle,
+        };
+    }
     let hold = match state {
-        HoldState::Idle => return Decision::Idle,
-        // There is nothing to time yet: the recording this hold will stop does
-        // not exist until the device is open. The state changes to `Live` or
-        // back to `Idle` on the request thread, and that transition wakes the
-        // watcher, so no deadline is needed to get it moving again.
-        HoldState::Opening(_) => return Decision::Idle,
-        // The watcher is inside this hold's pipeline already. Reachable only
-        // if something other than the watcher ever calls this.
-        HoldState::Ending(_) => return Decision::Idle,
+        // There is nothing to time yet: an idle or settled mechanism owns no
+        // take, and the recording an `Opening` hold will stop does not exist
+        // until the device is open. The state changes to `Live` or back on
+        // the request thread, and that transition wakes the watcher, so no
+        // deadline is needed to get it moving again. `Ending` is already
+        // inside the watcher's pipeline, reachable only if something other
+        // than the watcher ever calls this.
+        HoldState::Idle | HoldState::Settled(_) | HoldState::Opening(_) | HoldState::Ending(_) => {
+            return Decision::Idle
+        }
         HoldState::Live(hold) => hold,
     };
     let deadline = hold.last_poke.saturating_add(settings.release_ms);
@@ -292,6 +393,15 @@ mod tests {
         Settings {
             release_ms: 1000,
             min_hold_ms: 300,
+            toggle: false,
+        }
+    }
+
+    fn toggle_settings() -> Settings {
+        Settings {
+            release_ms: 1000,
+            min_hold_ms: 300,
+            toggle: true,
         }
     }
 
@@ -308,6 +418,8 @@ mod tests {
             began,
             last_poke,
             pokes: 2,
+            end_press: None,
+            cancelled: false,
         }
     }
 
@@ -400,5 +512,127 @@ mod tests {
         waiter
             .join()
             .expect("the contract is the trait's, not one implementation's");
+    }
+
+    fn ending_at(began: Stamp, last_poke: Stamp, end_press: Stamp) -> HoldState {
+        let mut hold = hold_at(began, last_poke);
+        hold.end_press = Some(end_press);
+        HoldState::Ending(hold)
+    }
+
+    fn cancelled(state: HoldState, last_poke: Stamp) -> HoldState {
+        match state {
+            HoldState::Opening(mut hold) | HoldState::Live(mut hold) => {
+                hold.last_poke = last_poke;
+                hold.cancelled = true;
+                HoldState::Opening(hold)
+            }
+            HoldState::Ending(mut hold) => {
+                hold.last_poke = last_poke;
+                hold.cancelled = true;
+                HoldState::Ending(hold)
+            }
+            HoldState::Idle | HoldState::Settled(_) => state,
+        }
+    }
+
+    #[test]
+    fn what_a_toggle_request_means_is_one_table() {
+        // One table rather than one test per row: the rows are the same rule
+        // in different states, and the release boundary is what they carry.
+        let rows: Vec<(HoldState, Stamp, Press)> = vec![
+            (HoldState::Idle, 0, Press::Start),
+            (HoldState::Settled(5_000), 5_999, Press::Ignore),
+            (HoldState::Settled(5_000), 6_000, Press::Start),
+            (HoldState::Opening(hold_at(0, 0)), 999, Press::Repeat),
+            (HoldState::Opening(hold_at(0, 0)), 1_000, Press::End),
+            (HoldState::Settled(0), 0, Press::Ignore),
+            (live_at(0, 4_000), 4_999, Press::Repeat),
+            (live_at(0, 4_000), 5_000, Press::End),
+            // A device still opening after a second press: its repeats belong
+            // to that press and a later press is refused.
+            (
+                {
+                    let mut hold = hold_at(0, 1_000);
+                    hold.end_press = Some(1_000);
+                    HoldState::Opening(hold)
+                },
+                1_999,
+                Press::Ignore,
+            ),
+            (
+                {
+                    let mut hold = hold_at(0, 1_000);
+                    hold.end_press = Some(1_000);
+                    HoldState::Opening(hold)
+                },
+                2_000,
+                Press::Busy,
+            ),
+            (ending_at(0, 1_000, 1_000), 1_999, Press::Ignore),
+            (ending_at(0, 1_000, 1_000), 2_000, Press::Busy),
+            // A cancelled recording still being cleaned up: its press repeats
+            // are swallowed and a new press is told it is being cancelled.
+            (
+                cancelled(HoldState::Opening(hold_at(0, 1_000)), 1_000),
+                1_999,
+                Press::Ignore,
+            ),
+            (
+                cancelled(HoldState::Opening(hold_at(0, 1_000)), 1_000),
+                2_000,
+                Press::Cancelling,
+            ),
+            (
+                cancelled(ending_at(0, 1_000, 1_000), 1_000),
+                1_999,
+                Press::Ignore,
+            ),
+            (
+                cancelled(ending_at(0, 1_000, 1_000), 1_000),
+                2_000,
+                Press::Cancelling,
+            ),
+        ];
+        for (state, now, expected) in rows {
+            assert_eq!(
+                toggle_press(now, &state, &toggle_settings()),
+                expected,
+                "state={state:?} now={now}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_toggle_recording_runs_until_a_press_ends_it_and_has_no_minimum_hold() {
+        // Ten minutes without a request: the recording is still running.
+        assert_eq!(
+            decide(600_000, &live_at(0, 5_000), &toggle_settings()),
+            Decision::Idle
+        );
+        // A hold shorter than `min_hold_ms` is not a tap in toggle mode: it
+        // runs until the second press ends it.
+        assert_eq!(
+            decide(600_000, &live_at(0, 0), &toggle_settings()),
+            Decision::Idle
+        );
+        assert_eq!(
+            decide(
+                600_000,
+                &HoldState::Opening(hold_at(0, 0)),
+                &toggle_settings()
+            ),
+            Decision::Idle
+        );
+        assert_eq!(
+            decide(600_000, &HoldState::Settled(5_000), &toggle_settings()),
+            Decision::Idle
+        );
+        // The second press at 2_000 ends it. Repeats of that press moved
+        // `last_poke` to 6_000 and must not stretch the reported length.
+        assert_eq!(
+            decide(7_000, &ending_at(0, 6_000, 2_000), &toggle_settings()),
+            Decision::Release { held_ms: 2_000 }
+        );
     }
 }

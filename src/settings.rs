@@ -18,8 +18,8 @@ use crate::stt::catalogue;
 
 /// The sections in the order a person meets them. A test fails when the serialised
 /// defaults hold a section that is not here, and when this names one they lack.
-const ORDER: [&str; 8] = [
-    "audio", "stt", "rewrite", "ui", "delivery", "context", "ptt", "record",
+const ORDER: [&str; 9] = [
+    "audio", "stt", "rewrite", "ui", "delivery", "preview", "context", "ptt", "record",
 ];
 
 /// The keys that hold a secret. They are shown as set or not set and never changed
@@ -595,7 +595,7 @@ mod tests {
         let names: Vec<&str> = sections().iter().map(|x| x.name).collect();
         assert_eq!(
             names,
-            ["audio", "stt", "rewrite", "ui", "delivery", "context", "ptt", "record"]
+            ["audio", "stt", "rewrite", "ui", "delivery", "preview", "context", "ptt", "record"]
         );
         // The order names exactly the sections the type has: a section added to the
         // configuration fails here until it is placed.
@@ -623,6 +623,20 @@ mod tests {
         }
         let total: usize = sections().iter().map(|x| x.keys.len()).sum();
         assert!(total >= 25, "{total} keys");
+    }
+
+    #[test]
+    fn the_ptt_section_lists_toggle_with_its_default() {
+        let ptt = sections()
+            .into_iter()
+            .find(|section| section.name == "ptt")
+            .expect("a ptt section");
+        let toggle = ptt
+            .keys
+            .iter()
+            .find(|key| key.name == "toggle")
+            .expect("toggle is listed like the other [ptt] keys");
+        assert_eq!(toggle.default, Value::Boolean(false));
     }
 
     #[test]
@@ -750,7 +764,7 @@ mod tests {
         let mut world = FakeWorld::new("menu-invalid", "");
         let (code, said) = drive(&mut world, "99\n1\n99\n\n\n");
         assert_eq!(code, 0, "{said}");
-        assert!(said.contains("between 1 and 8"), "{said}");
+        assert!(said.contains("between 1 and 9"), "{said}");
         assert!(said.contains("between 1 and 2"), "{said}");
     }
 
