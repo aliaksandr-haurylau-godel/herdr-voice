@@ -246,8 +246,8 @@ the moment of that commit minus `overlap_ms`. One request carries the audio from
 the window's start to the live edge, capped at `tail_ms + overlap_ms` back from
 the live edge: while the uncommitted audio after the last commit fits in
 `tail_ms`, that is the overlap before the commit plus the uncommitted audio;
-once it outgrows `tail_ms`, the overlap falls outside the cap and the request
-carries the last `tail_ms + overlap_ms` of uncommitted audio. It copies the
+past `tail_ms` the cap cuts the overlap shorter, and once the uncommitted audio
+reaches `tail_ms + overlap_ms`, no overlap is left in the request. It copies the
 window's samples out of the recorder's buffer under the buffer's lock and
 encodes a 16 kHz mono WAV in memory after releasing it, so the callback that
 delivers audio never waits on a request. The request's prompt is the committed
@@ -255,10 +255,10 @@ text.
 
 The answer is one line: control characters and newlines become single spaces,
 whitespace runs collapse and the ends are trimmed. Its words that repeat the end
-of the committed text are removed, compared without sentence punctuation or
-case, because the window begins `overlap_ms` before the last commit and the
-engine hears those words again. The display text is the committed text followed
-by what is left of the partial. When the longest prefix of the partial ending in
+of the committed text are removed, compared without sentence punctuation, quote
+marks, brackets or case, because the window begins `overlap_ms` before the last
+commit and the engine hears those words again. The display text is the committed
+text followed by what is left of the partial. When the longest prefix of the partial ending in
 a sentence terminator — a `.`, `?` or `!` followed by whitespace, the end, or a
 closing quote or bracket, which the prefix includes — is the same in two
 consecutive partials, that prefix is appended to the committed text — which only
@@ -594,10 +594,9 @@ the daemon says so once at start and runs the take as though the key were off.
 before the window is trimmed, and `overlap_ms` the audio before the last commit
 re-sent with it so a word split across the commit point is heard in context; a
 request never carries more than `tail_ms + overlap_ms` of audio back from the
-live edge, and once the uncommitted audio outgrows `tail_ms` it carries the last
-`tail_ms + overlap_ms` of that audio. `poll_ms` is raised to 100 ms and `tail_ms`
-to 1000 ms when a configuration file asks for less; `overlap_ms` has no floor
-above zero, and zero re-sends none of the committed audio. The preview request's
+live edge, so uncommitted audio past `tail_ms` first pushes out the overlap
+before the commit. `poll_ms` is raised to 100 ms and `tail_ms` to 1000 ms when a
+configuration file asks for less; `overlap_ms` has no floor above zero, and zero re-sends none of the committed audio. The preview request's
 2-second bound in the table under "Bounds on outward calls" is not a key.
 
 `[rewrite] sentence_case` defaults to `true`. Whenever no rewrite engine produced the text — `engine = "off"`, no engine available, the phrase skipped as plain, or the engine failing — the transcript goes through the sentence-case pass described in section 4 "Rewrite" before delivery. Text an engine returned is delivered exactly as returned and is never changed by this key. Setting it to `false` delivers the raw transcript in every one of those cases. An unavailable engine is told once, not on every take; its notice says the transcript is delivered without the engine's rewrite.
