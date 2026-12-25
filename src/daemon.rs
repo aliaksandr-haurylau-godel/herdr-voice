@@ -214,6 +214,12 @@ pub fn answer(request: &Request, recorder: &Recorder, runtime: &Runtime) -> (Rep
             Control::Continue,
         ),
         command if needs_target_pane(command) => {
+            if command == "ptt" && runtime.ptt.toggle {
+                return (
+                    ptt_toggle(recorder, runtime, &request.context),
+                    Control::Continue,
+                );
+            }
             // A repeat that arrives is evidence the key is down, whatever its
             // payload turns out to say. The context answers where the take
             // goes, and that was settled when the hold began.
@@ -284,39 +290,112 @@ pub fn answer(request: &Request, recorder: &Recorder, runtime: &Runtime) -> (Rep
     }
 }
 
+/// The reply for a recording that was cancelled, whichever request asks.
+fn cancelled_message(target: &str) -> String {
+    format!("cancelled the recording for {target}; nothing was transcribed or delivered")
+}
+
 /// Throws away the take that is recording, if there is one.
 ///
-/// The hold guard is kept from the check until the recorder has answered, so a
-/// `ptt` cannot claim a hold and start the recorder in between and have its take
-/// discarded here (`tasks/18/DESIGN_18.md`, decision 5). The recorder thread
-/// never takes that guard, so holding it across the call cannot deadlock. A hold
-/// is refused, not ended: ending one at once is issue #55.
+/// The hold guard is taken once and kept from the check until the recorder has
+/// answered, so a `ptt` cannot claim a hold and start the recorder in between
+/// and have its take discarded here (`tasks/18/DESIGN_18.md`, decision 5). The
+/// recorder thread never takes that guard, so holding it across the call cannot
+/// deadlock. A toggle recording is only marked; the watcher ends it. Without
+/// one, and in hold mode, a hold is refused, not ended: ending one at once is
+/// issue #55.
 fn cancel(recorder: &Recorder, runtime: &Runtime) -> Reply {
     let cancelled = {
-        let state = hold_of(runtime);
-        if let Some(why) = hold_refusal(&state) {
-            return Reply::Error(why);
+        let mut state = hold_of(runtime);
+        if runtime.ptt.toggle {
+            if let Some(reply) = cancel_toggle_recording(&mut state, runtime) {
+                return reply;
+            }
         }
-        if let Some(target) = dictating_pane(runtime) {
-            return Reply::Error(format!(
-                "the dictation for {target} is still being transcribed; wait for it to land"
-            ));
+        match cancel_hold(recorder, runtime, &state) {
+            Ok(cancelled) => cancelled,
+            Err(reply) => return reply,
         }
-        let cancelled = recorder.cancel();
-        // A preview kept in its pane after a failed take is the box's only
-        // content: cancel clears it and makes no other herdr call. Kept under
-        // the hold guard so a ptt cannot start a new preview between the
-        // refusal check and the erase.
-        erase_preview(runtime);
-        cancelled
     };
+    cancelled_reply(runtime, cancelled)
+}
+
+/// Marks a toggle recording cancelled, or refuses a `cancel` after the take
+/// reached its pipeline. `None` means no toggle recording exists, so `cancel`
+/// takes the same path as hold mode. The caller holds the hold guard.
+///
+/// The mark is the whole of `cancel`'s work on a recording: the watcher is
+/// the only thread that ends one. A live recording moves to `Ending` at once,
+/// as the ending press does, so presses and `dictate` are refused while its
+/// preview and take are cleaned up; a device still opening keeps the mark on
+/// `Opening` until `begin_toggle_take` promotes it. A second `cancel` gets the
+/// same reply at once.
+fn cancel_toggle_recording(state: &mut crate::ptt::HoldState, runtime: &Runtime) -> Option<Reply> {
+    match &mut *state {
+        crate::ptt::HoldState::Opening(hold) => {
+            let target = hold.target.clone();
+            hold.cancelled = true;
+            // No preview starts for this take any more, so one tracked in the
+            // pane is an earlier take's: whoever ends this one, the daemon's
+            // stop included, reads the box before erasing it.
+            carry_kept_preview(runtime, &target);
+            runtime.clock.wake();
+            Some(Reply::Ok(cancelled_message(&target)))
+        }
+        crate::ptt::HoldState::Live(hold) => {
+            let target = hold.target.clone();
+            hold.cancelled = true;
+            let claimed = std::mem::take(&mut *state);
+            if let crate::ptt::HoldState::Live(hold) = claimed {
+                *state = crate::ptt::HoldState::Ending(hold);
+            }
+            runtime.clock.wake();
+            Some(Reply::Ok(cancelled_message(&target)))
+        }
+        crate::ptt::HoldState::Ending(hold) if hold.cancelled => {
+            Some(Reply::Ok(cancelled_message(&hold.target)))
+        }
+        crate::ptt::HoldState::Ending(hold) => {
+            Some(Reply::Error(toggle_pipeline_refusal(&hold.target)))
+        }
+        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => None,
+    }
+}
+
+/// `cancel` when no toggle recording exists, run under the hold guard its
+/// caller holds: a hold is refused while it has a take, and a dictate recording
+/// is discarded and kept previews cleared. `Err` carries the refusal to answer
+/// with.
+fn cancel_hold(
+    recorder: &Recorder,
+    runtime: &Runtime,
+    state: &crate::ptt::HoldState,
+) -> Result<Cancelled, Reply> {
+    if let Some(why) = hold_refusal(state) {
+        return Err(Reply::Error(why));
+    }
+    if let Some(target) = dictating_pane(runtime) {
+        return Err(Reply::Error(format!(
+            "the dictation for {target} is still being transcribed; wait for it to land"
+        )));
+    }
+    let cancelled = recorder.cancel();
+    // A preview kept in its pane after a failed take is the box's only
+    // content: cancel clears it and makes no other herdr call. Kept under
+    // the hold guard so a ptt cannot start a new preview between the
+    // refusal check and the erase.
+    erase_preview(runtime, None);
+    Ok(cancelled)
+}
+
+/// The reply `cancel` gives for what it discarded: a `Recording` indicator
+/// the discarded take left goes idle, and the reply names the take.
+fn cancelled_reply(runtime: &Runtime, cancelled: Cancelled) -> Reply {
     match cancelled {
         Cancelled::NothingRunning => Reply::Ok("nothing to cancel".to_string()),
         Cancelled::Discarded { target } => {
             publish_idle_if_recording(runtime, &target);
-            Reply::Ok(format!(
-                "cancelled the recording for {target}; nothing was transcribed or delivered"
-            ))
+            Reply::Ok(cancelled_message(&target))
         }
     }
 }
@@ -439,7 +518,7 @@ fn dictate(
     // watcher to report as failed a take that was in fact delivered.
     {
         let state = hold_of(runtime);
-        if let Some(why) = hold_refusal(&state) {
+        if let Some(why) = refusal(&state, runtime.ptt.toggle) {
             return Reply::Error(why);
         }
         if let Some(target) = dictating_pane(runtime) {
@@ -514,12 +593,25 @@ fn finish_already_running(recorder: &Recorder, runtime: &Runtime, pane: &str) ->
     }
 }
 
+/// Why `dictate` may not touch the recorder while a hold or a toggle take
+/// exists, or `None` when this mechanism owns nothing. The `dictate` command
+/// and its pipeline claim share it so that the two cannot say different things
+/// about the same state. Hold-to-talk keeps its own words when toggle mode is
+/// off.
+fn refusal(state: &crate::ptt::HoldState, toggle: bool) -> Option<String> {
+    if toggle {
+        toggle_refusal(state)
+    } else {
+        hold_refusal(state)
+    }
+}
+
 /// Why a command that acts on the recorder is refused while a hold exists, or
 /// `None` when there is no hold. `dictate` and `cancel` share it so that the two
 /// cannot say different things about the same state.
 fn hold_refusal(state: &crate::ptt::HoldState) -> Option<String> {
     match state {
-        crate::ptt::HoldState::Idle => None,
+        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => None,
         crate::ptt::HoldState::Opening(hold) | crate::ptt::HoldState::Live(hold) => Some(format!(
             "holding for {}: a key is being held, and the recording ends \
                  on its own when the key comes up",
@@ -531,6 +623,53 @@ fn hold_refusal(state: &crate::ptt::HoldState) -> Option<String> {
             hold.target
         )),
     }
+}
+
+/// Why `dictate` is refused during a toggle take, or `None` when this
+/// mechanism owns nothing. The text does not say a key is held, because in
+/// toggle mode none is; it says what the recording's state is and what to do.
+fn toggle_refusal(state: &crate::ptt::HoldState) -> Option<String> {
+    match state {
+        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => None,
+        crate::ptt::HoldState::Opening(hold)
+        | crate::ptt::HoldState::Live(hold)
+        | crate::ptt::HoldState::Ending(hold)
+            if hold.cancelled =>
+        {
+            Some(toggle_cancelling_refusal(&hold.target))
+        }
+        crate::ptt::HoldState::Opening(hold) | crate::ptt::HoldState::Live(hold) => {
+            if hold.end_press.is_some() {
+                Some(toggle_pipeline_refusal(&hold.target))
+            } else {
+                Some(toggle_recording_refusal(&hold.target))
+            }
+        }
+        crate::ptt::HoldState::Ending(hold) => Some(toggle_pipeline_refusal(&hold.target)),
+    }
+}
+
+/// Refusal of `dictate` while a toggle recording runs.
+fn toggle_recording_refusal(target: &str) -> String {
+    format!("recording for {target}: press the push-to-talk key again to finish it")
+}
+
+/// Refusal of a press, `dictate` or `cancel` while the last take is still in
+/// its pipeline.
+fn toggle_pipeline_refusal(target: &str) -> String {
+    format!("the take recorded for {target} is still being transcribed")
+}
+
+/// Refusal of a press or `dictate` while a cancelled toggle recording has not
+/// been cleaned up yet.
+fn toggle_cancelling_refusal(target: &str) -> String {
+    format!("the recording for {target} is still being cancelled; try again in a moment")
+}
+
+/// Refusal of a toggle press while a `dictate` recording is already running.
+fn toggle_already_running_refusal() -> String {
+    "a take is already recording for another action; end it with `herdr-voice dictate` first"
+        .to_string()
 }
 
 /// The one way the take path says what it is doing. A poisoned lock is
@@ -583,7 +722,9 @@ fn refresh_hold(runtime: &Runtime) -> Option<String> {
         // A hold whose take is already in the pipeline is not continued by a
         // repeat: its stamp decides nothing any more, and there is no hold for
         // a refusal to be journalled against.
-        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Ending(_) => None,
+        crate::ptt::HoldState::Idle
+        | crate::ptt::HoldState::Ending(_)
+        | crate::ptt::HoldState::Settled(_) => None,
     }
 }
 
@@ -618,16 +759,17 @@ fn dictating_pane(runtime: &Runtime) -> Option<String> {
 /// hold in its pipeline is refused with that state's reason, and a second
 /// dictation is refused while the first keeps the claim. Only a transient
 /// `Opening` claim from a `ptt` that lost to the running recorder settles back
-/// to idle; the loop waits for that.
+/// to idle; the loop waits for that. In toggle mode an `Opening` take is a
+/// real recording whose device is opening, so it is refused at once.
 fn begin_dictation(runtime: &Runtime, pane: &str) -> Result<(), String> {
     loop {
         let state = hold_of(runtime);
-        if matches!(&*state, crate::ptt::HoldState::Opening(_)) {
+        if !runtime.ptt.toggle && matches!(&*state, crate::ptt::HoldState::Opening(_)) {
             drop(state);
             std::thread::sleep(std::time::Duration::from_millis(5));
             continue;
         }
-        if let Some(why) = hold_refusal(&state) {
+        if let Some(why) = refusal(&state, runtime.ptt.toggle) {
             return Err(why);
         }
         let mut dictating = runtime
@@ -713,7 +855,7 @@ fn ptt(
                     hold.target
                 ))
             }
-            crate::ptt::HoldState::Idle => {
+            crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => {
                 if let Some(target) = dictating_pane(runtime) {
                     return Reply::Error(format!(
                         "the dictation for {target} is still being transcribed; \
@@ -728,6 +870,8 @@ fn ptt(
                     began: now,
                     last_poke: now,
                     pokes: 1,
+                    end_press: None,
+                    cancelled: false,
                 });
             }
         }
@@ -793,7 +937,349 @@ fn ptt(
     }
 }
 
-/// Ends a hold when the repeats stop.
+/// One `ptt` request in toggle mode: a press of the key that starts or ends a
+/// recording, or one of its repeats.
+///
+/// The context is parsed first and the decision, its state change and the
+/// press stamp all move under the hold guard, so two requests arriving together
+/// cannot both start or both end a recording. A request whose context cannot be
+/// read still counts as part of the press it belongs to: a new press still
+/// ends a recording that is running, and a repeat still moves the stamp. A
+/// start refused because a dictation is still being transcribed stamps the
+/// press too, so its repeats stay repeats once that dictation lands.
+fn ptt_toggle(recorder: &Recorder, runtime: &Runtime, body: &[u8]) -> Reply {
+    enum Step {
+        Start {
+            pane: String,
+            cwd: Option<String>,
+            agent: Option<String>,
+            tab: Option<String>,
+            since: crate::ptt::Stamp,
+        },
+        Finish {
+            reply: Reply,
+            wake: bool,
+            line: Option<String>,
+        },
+    }
+
+    let (invocation, pane, no_pane) = match context::parse(body) {
+        Err(why) => (None, None, why.to_string()),
+        Ok(invocation) => {
+            let pane = invocation.target_pane().map(str::to_string);
+            let why = if pane.is_none() {
+                "the invocation context names no focused pane; \
+                 invoke this from a pane running an agent"
+                    .to_string()
+            } else {
+                String::new()
+            };
+            (Some(invocation), pane, why)
+        }
+    };
+
+    let step = {
+        let mut state = hold_of(runtime);
+        // Sampled under the guard so a request queued behind a slow holder of
+        // the guard is judged and stamped at the moment it is applied.
+        let now = runtime.clock.now();
+        match crate::ptt::toggle_press(now, &state, &runtime.ptt) {
+            crate::ptt::Press::Start => {
+                let Some(pane) = pane else {
+                    // A press whose context cannot be read starts nothing,
+                    // so it may stay unstamped: a readable repeat of the
+                    // same press is a better start than none.
+                    return Reply::Error(no_pane);
+                };
+                if let Some(target) = dictating_pane(runtime) {
+                    // The refusal is this press's answer too: stamping it
+                    // keeps its repeats from starting a recording when the
+                    // dictation lands while the key is still held.
+                    *state = crate::ptt::HoldState::Settled(now);
+                    return Reply::Error(toggle_pipeline_refusal(&target));
+                }
+                let cwd = invocation
+                    .as_ref()
+                    .and_then(|invocation| invocation.focused_pane_cwd.clone());
+                let agent = invocation
+                    .as_ref()
+                    .and_then(|invocation| invocation.focused_pane_agent.clone());
+                let tab = invocation
+                    .as_ref()
+                    .and_then(|invocation| invocation.tab_id.clone());
+                *state = crate::ptt::HoldState::Opening(crate::ptt::Hold {
+                    target: pane.clone(),
+                    cwd: cwd.clone(),
+                    agent: agent.clone(),
+                    tab: tab.clone(),
+                    began: now,
+                    last_poke: now,
+                    pokes: 1,
+                    end_press: None,
+                    cancelled: false,
+                });
+                Step::Start {
+                    pane,
+                    cwd,
+                    agent,
+                    tab,
+                    since: now,
+                }
+            }
+            crate::ptt::Press::Repeat => {
+                let mut line = None;
+                let reply = if let crate::ptt::HoldState::Opening(hold)
+                | crate::ptt::HoldState::Live(hold) = &mut *state
+                {
+                    hold.last_poke = now;
+                    hold.pokes = hold.pokes.saturating_add(1);
+                    let target = hold.target.clone();
+                    if no_pane.is_empty() {
+                        Reply::Ok(format!("recording for {target}"))
+                    } else {
+                        line = Some(toggle_unreadable_repeat_line(&target, &no_pane));
+                        Reply::Error(no_pane)
+                    }
+                } else {
+                    Reply::Ok(String::new())
+                };
+                Step::Finish {
+                    reply,
+                    wake: false,
+                    line,
+                }
+            }
+            crate::ptt::Press::End => {
+                if let crate::ptt::HoldState::Opening(hold) | crate::ptt::HoldState::Live(hold) =
+                    &mut *state
+                {
+                    hold.last_poke = now;
+                    hold.end_press = Some(now);
+                }
+                let live = matches!(&*state, crate::ptt::HoldState::Live(_));
+                if live {
+                    let claimed = std::mem::take(&mut *state);
+                    if let crate::ptt::HoldState::Live(hold) = claimed {
+                        *state = crate::ptt::HoldState::Ending(hold);
+                    }
+                }
+                let reply = if no_pane.is_empty() {
+                    Reply::Ok(String::new())
+                } else {
+                    Reply::Error(no_pane)
+                };
+                Step::Finish {
+                    reply,
+                    wake: live,
+                    line: None,
+                }
+            }
+            crate::ptt::Press::Ignore => {
+                stamp_press(&mut state, now);
+                let reply = if no_pane.is_empty() {
+                    Reply::Ok(String::new())
+                } else {
+                    Reply::Error(no_pane)
+                };
+                Step::Finish {
+                    reply,
+                    wake: false,
+                    line: None,
+                }
+            }
+            crate::ptt::Press::Busy => {
+                let target = match &*state {
+                    crate::ptt::HoldState::Opening(hold)
+                    | crate::ptt::HoldState::Live(hold)
+                    | crate::ptt::HoldState::Ending(hold) => hold.target.clone(),
+                    crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => {
+                        String::new()
+                    }
+                };
+                stamp_press(&mut state, now);
+                Step::Finish {
+                    reply: Reply::Error(toggle_pipeline_refusal(&target)),
+                    wake: false,
+                    line: None,
+                }
+            }
+            crate::ptt::Press::Cancelling => {
+                let target = match &*state {
+                    crate::ptt::HoldState::Opening(hold)
+                    | crate::ptt::HoldState::Live(hold)
+                    | crate::ptt::HoldState::Ending(hold) => hold.target.clone(),
+                    crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => {
+                        String::new()
+                    }
+                };
+                stamp_press(&mut state, now);
+                Step::Finish {
+                    reply: Reply::Error(toggle_cancelling_refusal(&target)),
+                    wake: false,
+                    line: None,
+                }
+            }
+        }
+    };
+
+    match step {
+        Step::Start {
+            pane,
+            cwd,
+            agent,
+            tab,
+            since,
+        } => {
+            let started = recorder.start(&pane, cwd.as_deref(), agent.as_deref(), tab.as_deref());
+            begin_toggle_take(recorder, runtime, started, &pane, tab.as_deref(), since)
+        }
+        Step::Finish { reply, wake, line } => {
+            if let Some(line) = line {
+                runtime.journal.write(&line);
+            }
+            if wake {
+                runtime.clock.wake();
+            }
+            reply
+        }
+    }
+}
+
+/// Moves whichever toggle press stamp exists to `now`. An `Idle` state holds
+/// no stamp and is left alone.
+fn stamp_press(state: &mut crate::ptt::HoldState, now: crate::ptt::Stamp) {
+    match state {
+        crate::ptt::HoldState::Opening(hold)
+        | crate::ptt::HoldState::Live(hold)
+        | crate::ptt::HoldState::Ending(hold) => hold.last_poke = now,
+        crate::ptt::HoldState::Settled(last) => *last = now,
+        crate::ptt::HoldState::Idle => {}
+    }
+}
+
+/// Promotes a toggle recording whose device just opened, or settles a start
+/// the recorder refused.
+///
+/// A second press or a `cancel` that arrived while the device opened left
+/// `end_press` or `cancelled` on the hold: the recording goes straight to
+/// `Ending`, so the watcher ends or discards it as soon as the device is open,
+/// and no preview is started for it. Any preview already tracked in the pane
+/// belongs to an earlier take, so it is marked carried on either outcome: its
+/// erase reads the box first, whether this take ends while opening or starts
+/// its own preview (which replaces the session when it can, and when there is
+/// no snapshot leaves the kept one to be erased by that mark).
+///
+/// The hold guard stays held through the promotion, the indicator publish and
+/// `start_preview`, so a cancel cannot slip in between them and leave a poller
+/// started for a take it has already thrown away.
+fn begin_toggle_take(
+    recorder: &Recorder,
+    runtime: &Runtime,
+    started: Started,
+    pane: &str,
+    tab: Option<&str>,
+    since: crate::ptt::Stamp,
+) -> Reply {
+    match started {
+        Started::Began => {
+            let cancelled_while_opening = {
+                let mut state = hold_of(runtime);
+                let claimed = std::mem::take(&mut *state);
+                let (target, ending, cancelled) = match claimed {
+                    crate::ptt::HoldState::Opening(hold) => {
+                        let target = hold.target.clone();
+                        let cancelled = hold.cancelled;
+                        let ending = cancelled || hold.end_press.is_some();
+                        *state = if ending {
+                            crate::ptt::HoldState::Ending(hold)
+                        } else {
+                            crate::ptt::HoldState::Live(hold)
+                        };
+                        (Some(target), ending, cancelled)
+                    }
+                    // The daemon stopped while the device was opening and
+                    // took the hold; there is nothing left to promote.
+                    other => {
+                        *state = other;
+                        (None, false, false)
+                    }
+                };
+                if let Some(target) = target {
+                    carry_kept_preview(runtime, &target);
+                    publish(
+                        runtime,
+                        Activity::Recording {
+                            target: target.clone(),
+                            tab: tab.map(std::string::ToString::to_string),
+                            since,
+                        },
+                    );
+                    if !ending {
+                        start_preview(recorder, runtime, &target);
+                    }
+                }
+                cancelled
+            };
+            runtime.clock.wake();
+            if cancelled_while_opening {
+                Reply::Ok(cancelled_message(pane))
+            } else {
+                Reply::Ok(format!("recording for {pane}"))
+            }
+        }
+        refused => {
+            {
+                // No device opened for this start, so its claim has to go. The
+                // press stamp stays, so repeats of this press start nothing
+                // while a later press tries the device again. The daemon
+                // stopping may have taken the hold while this start waited;
+                // leave that alone.
+                let mut state = hold_of(runtime);
+                let claimed = std::mem::take(&mut *state);
+                match claimed {
+                    // `cancel` was answered for the recording that already
+                    // owns the recorder. The watcher discards it, so no herdr
+                    // call runs under this guard.
+                    crate::ptt::HoldState::Opening(hold)
+                        if hold.cancelled && matches!(refused, Started::AlreadyRunning) =>
+                    {
+                        *state = crate::ptt::HoldState::Ending(hold);
+                        drop(state);
+                        runtime.clock.wake();
+                        return Reply::Ok(cancelled_message(pane));
+                    }
+                    crate::ptt::HoldState::Opening(hold) => {
+                        *state = crate::ptt::HoldState::Settled(hold.last_poke);
+                    }
+                    other => *state = other,
+                }
+            }
+            runtime.clock.wake();
+            match refused {
+                Started::CouldNotStart(why) | Started::PreviousFailure(why) => Reply::Error(why),
+                Started::AlreadyRunning => Reply::Error(toggle_already_running_refusal()),
+                Started::Began => Reply::Ok(format!("recording for {pane}")),
+            }
+        }
+    }
+}
+
+/// Marks a preview tracked in `pane` as carried and unverified: the take that
+/// just opened in the pane may start no preview of its own — it ended while
+/// its device opened, or the recorder had no snapshot for it — so a preview
+/// kept there by an earlier take is not this take's to erase by count.
+fn carry_kept_preview(runtime: &Runtime, pane: &str) {
+    let sessions = runtime
+        .preview_sessions
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(session) = sessions.get(pane) {
+        session.carried_unverified.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Ends a hold when the repeats stop, and in toggle mode also discards a
+/// recording that `cancel` marked.
 ///
 /// One thread for the daemon's life: a hold is a singleton, because the
 /// recorder serves one take at a time. The pipeline runs here too, and it takes
@@ -816,9 +1302,20 @@ fn watch(recorder: Arc<Recorder>, runtime: Arc<Runtime>, stop: Arc<AtomicBool>) 
                 let Some(hold) = begin_ending(&runtime) else {
                     continue;
                 };
-                runtime
-                    .journal
-                    .write(&released_line(&hold.target, held_ms, hold.pokes));
+                if runtime.ptt.toggle && hold.cancelled {
+                    discard_cancelled_take(&recorder, &runtime, &hold);
+                    finish_ending(&runtime);
+                    continue;
+                }
+                if runtime.ptt.toggle {
+                    runtime
+                        .journal
+                        .write(&toggle_ended_line(&hold.target, held_ms));
+                } else {
+                    runtime
+                        .journal
+                        .write(&released_line(&hold.target, held_ms, hold.pokes));
+                }
                 end_take(&recorder, &runtime, &hold);
                 finish_ending(&runtime);
             }
@@ -846,10 +1343,18 @@ fn watch(recorder: Arc<Recorder>, runtime: Arc<Runtime>, stop: Arc<AtomicBool>) 
 /// that claimed it finds nothing left to promote and answers as it would have,
 /// and the recording it opened, if it opened one, outlives nothing: the process
 /// is on its way out.
+///
+/// A cancelled toggle recording is thrown away instead: nothing is kept and
+/// nothing is named as kept, and its live preview leaves the box the same way
+/// the watcher's own discard erases it.
 fn finish_on_shutdown(recorder: &Recorder, runtime: &Runtime) {
     let Some(hold) = take_hold(runtime) else {
         return;
     };
+    if hold.cancelled {
+        discard_cancelled_take(recorder, runtime, &hold);
+        return;
+    }
     let poller = request_preview_stop(runtime);
     let stopped = recorder.stop();
     join_preview(runtime, poller);
@@ -857,13 +1362,24 @@ fn finish_on_shutdown(recorder: &Recorder, runtime: &Runtime) {
     // joined after this: its last look must not find a take still running.
     publish(runtime, Activity::Idle);
     match stopped {
-        Ok(take) => runtime.journal.write(&kept_on_shutdown_line(
-            &hold.target,
-            &take.path.display().to_string(),
-        )),
-        Err(why) => runtime
-            .journal
-            .write(&shutdown_lost_line(&hold.target, &why.to_string())),
+        Ok(take) => {
+            let path = take.path.display().to_string();
+            let line = if runtime.ptt.toggle {
+                toggle_kept_on_shutdown_line(&hold.target, &path)
+            } else {
+                kept_on_shutdown_line(&hold.target, &path)
+            };
+            runtime.journal.write(&line);
+        }
+        Err(why) => {
+            let why = why.to_string();
+            let line = if runtime.ptt.toggle {
+                toggle_shutdown_lost_line(&hold.target, &why)
+            } else {
+                shutdown_lost_line(&hold.target, &why)
+            };
+            runtime.journal.write(&line);
+        }
     }
 }
 
@@ -876,7 +1392,7 @@ fn finish_on_shutdown(recorder: &Recorder, runtime: &Runtime) {
 fn take_hold(runtime: &Runtime) -> Option<crate::ptt::Hold> {
     let mut state = hold_of(runtime);
     match std::mem::take(&mut *state) {
-        crate::ptt::HoldState::Idle => None,
+        crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => None,
         crate::ptt::HoldState::Opening(hold)
         | crate::ptt::HoldState::Live(hold)
         | crate::ptt::HoldState::Ending(hold) => Some(hold),
@@ -889,8 +1405,19 @@ fn take_hold(runtime: &Runtime) -> Option<crate::ptt::Hold> {
 /// and the delivery. That is the window a `dictate` used to land in and take the
 /// hold's own take for itself, and the one a `ptt` used to land in and start a
 /// second recording that nothing could time.
+///
+/// In toggle mode the request thread has already moved the state to `Ending`
+/// when the second press or a `cancel` arrived, so the watcher takes the hold
+/// from there and leaves the state in `Ending` until the pipeline or the
+/// cancelled cleanup is done.
 fn begin_ending(runtime: &Runtime) -> Option<crate::ptt::Hold> {
     let mut state = hold_of(runtime);
+    if runtime.ptt.toggle {
+        return match &*state {
+            crate::ptt::HoldState::Ending(hold) => Some(hold.clone()),
+            _ => None,
+        };
+    }
     match std::mem::take(&mut *state) {
         crate::ptt::HoldState::Live(hold) => {
             *state = crate::ptt::HoldState::Ending(hold.clone());
@@ -903,11 +1430,23 @@ fn begin_ending(runtime: &Runtime) -> Option<crate::ptt::Hold> {
     }
 }
 
-/// The pipeline is done and this mechanism holds nothing again. Anything but
-/// `Ending` is left alone: it was put there by something that is not this
-/// take, and is not this call's to clear.
+/// The pipeline or the cancelled cleanup is done and this mechanism holds
+/// nothing again. Anything but `Ending` is left alone: it was put there by
+/// something that is not this take, and is not this call's to clear.
+///
+/// In toggle mode the state becomes `Settled` with the latest press stamp,
+/// because repeats of the ending press may still be arriving and must not
+/// start a second recording.
 fn finish_ending(runtime: &Runtime) {
     let mut state = hold_of(runtime);
+    if runtime.ptt.toggle {
+        let taken = std::mem::take(&mut *state);
+        *state = match taken {
+            crate::ptt::HoldState::Ending(hold) => crate::ptt::HoldState::Settled(hold.last_poke),
+            other => other,
+        };
+        return;
+    }
     if matches!(&*state, crate::ptt::HoldState::Ending(_)) {
         *state = crate::ptt::HoldState::Idle;
     }
@@ -984,6 +1523,24 @@ impl PreviewSession {
         }
     }
 
+    /// Erases a cancelled live take's own preview with the trusted tracked
+    /// count, wording a failure the way a cancel does. Returns whether the
+    /// session is settled; a failed erase stays tracked for a later cancel to
+    /// retry.
+    fn erase_live_cancelled(&self) -> bool {
+        match self.deliverer.erase_all() {
+            Ok(()) => true,
+            Err(why) => {
+                self.journal.write(&preview_erase_failed_line(
+                    self.deliverer.pane(),
+                    &why,
+                    KeptEraseMode::Cancel,
+                ));
+                false
+            }
+        }
+    }
+
     /// Erases a preview a past take left in the box, after reading the box:
     /// only the part of the sent preview the box still ends with is erased,
     /// and nothing is erased when the box changed or could not be read.
@@ -1038,8 +1595,8 @@ impl PreviewSession {
     }
 }
 
-/// How a kept preview's erase failure is worded: `cancel` clears boxes and
-/// cancels no take, while a take about to deliver is still on its way.
+/// How a preview's erase failure is worded: `cancel` clears boxes and cancels
+/// no take, while a take about to deliver is still on its way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeptEraseMode {
     Cancel,
@@ -1116,11 +1673,14 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
     let shown = std::sync::Arc::clone(&session);
     let hold = std::sync::Arc::clone(&runtime.hold);
     let min_hold_ms = runtime.ptt.min_hold_ms;
+    let toggle = runtime.ptt.toggle;
     let herdr_binary = runtime.herdr_binary.clone();
     let on_display = Box::new(move |text: String| {
         // A hold shorter than `min_hold_ms` is a tap whose recording is
         // discarded, and a tap must not write into the box. The hold's own
-        // stamps say whether it can still turn out to be one.
+        // stamps say whether it can still turn out to be one. A toggle
+        // recording has no minimum length, so its preview shows from the
+        // first poll.
         let long_enough = {
             let state = hold
                 .lock()
@@ -1129,9 +1689,9 @@ fn start_preview(recorder: &Recorder, runtime: &Runtime, pane: &str) {
                 crate::ptt::HoldState::Opening(hold)
                 | crate::ptt::HoldState::Live(hold)
                 | crate::ptt::HoldState::Ending(hold) => {
-                    hold.last_poke.saturating_sub(hold.began) >= min_hold_ms
+                    toggle || hold.last_poke.saturating_sub(hold.began) >= min_hold_ms
                 }
-                crate::ptt::HoldState::Idle => false,
+                crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => false,
             }
         };
         if long_enough {
@@ -1164,10 +1724,15 @@ fn fresh_preview_deliverer(
     ))
 }
 
-/// Erases every preview a past take left in an input box, each after reading
-/// its box (see `PreviewSession::erase_kept`). A session whose box could not
-/// be read or whose erase failed stays tracked, so a later cancel can retry.
-fn erase_preview(runtime: &Runtime) {
+/// Erases the previews a take left in input boxes: the live toggle recording
+/// the watcher discarded in `live_pane` (trusting its tracked count, as
+/// delivery does, unless it still carries an unverified kept preview) and
+/// every kept preview from a past take, each after reading its box (see
+/// `PreviewSession::erase_kept`). A session whose box could not be read or
+/// whose erase failed stays tracked, so a later cancel can retry. The live
+/// take's poller has been stopped and joined before this runs, so nothing can
+/// type into a box after it is erased.
+fn erase_preview(runtime: &Runtime, live_pane: Option<&str>) {
     let sessions: Vec<(String, std::sync::Arc<PreviewSession>)> = {
         let mut held = runtime
             .preview_sessions
@@ -1176,11 +1741,15 @@ fn erase_preview(runtime: &Runtime) {
         std::mem::take(&mut *held).into_iter().collect()
     };
     for (pane, session) in sessions {
-        let settled = session.erase_kept(
-            &runtime.herdr_binary,
-            crate::bias::pane::BOUND,
-            KeptEraseMode::Cancel,
-        );
+        let settled = if Some(pane.as_str()) == live_pane && !session.carried_unverified() {
+            session.erase_live_cancelled()
+        } else {
+            session.erase_kept(
+                &runtime.herdr_binary,
+                crate::bias::pane::BOUND,
+                KeptEraseMode::Cancel,
+            )
+        };
         if !settled {
             runtime
                 .preview_sessions
@@ -1201,7 +1770,7 @@ fn erase_preview_in(runtime: &Runtime, pane: &str) {
     let kept = {
         let state = hold_of(runtime);
         match &*state {
-            crate::ptt::HoldState::Idle => true,
+            crate::ptt::HoldState::Idle | crate::ptt::HoldState::Settled(_) => true,
             crate::ptt::HoldState::Ending(hold) => {
                 if hold.target != pane {
                     return;
@@ -1273,6 +1842,21 @@ fn join_preview(runtime: &Runtime, poller: Option<crate::preview::poller::Poller
             .journal
             .write(&preview_thread_failed_line(&why));
     }
+}
+
+/// Ends a toggle recording that `cancel` marked. The watcher is the only
+/// thread that ends a toggle recording, so `cancel` only marked it and
+/// answered: here the preview thread is stopped and joined, the take is
+/// discarded without a failure report (`recorder.cancel()`, so a quiet take is
+/// no error), the indicator returns to idle, and the previews are erased
+/// without the hold guard so no press or second cancel is held behind an
+/// outward call. `finish_ending` settles the state afterwards.
+fn discard_cancelled_take(recorder: &Recorder, runtime: &Runtime, hold: &crate::ptt::Hold) {
+    let poller = request_preview_stop(runtime);
+    join_preview(runtime, poller);
+    drop(recorder.cancel());
+    publish(runtime, Activity::Idle);
+    erase_preview(runtime, Some(&hold.target));
 }
 
 /// A hold that was released: stop the recording and run the take through the
@@ -1959,11 +2543,23 @@ fn unreadable_repeat_line(target: &str, why: &str) -> String {
     format!("ptt {target}: a repeat could not be read ({why}); the hold continues")
 }
 
+/// A repeat whose context could not be read, while a toggle recording runs.
+/// Journal only, as `unreadable_repeat_line`.
+fn toggle_unreadable_repeat_line(target: &str, why: &str) -> String {
+    format!("ptt {target}: a repeat could not be read ({why}); the recording continues")
+}
+
 /// Written when the repeats stopped and the hold ended on its own. Journal
 /// only: the text arriving in the pane is what the person sees, and a hold
 /// ending on time is not something to act on.
 fn released_line(target: &str, held_ms: u64, pokes: u32) -> String {
     format!("ptt {target}: released after {held_ms} ms and {pokes} repeats")
+}
+
+/// Written when a second press ends a toggle recording. Journal only, the same
+/// as `released_line`.
+fn toggle_ended_line(target: &str, held_ms: u64) -> String {
+    format!("ptt {target}: ended by a second press after {held_ms} ms")
 }
 
 /// Written when the hold was shorter than `[ptt] min_hold_ms`. Both durations
@@ -2014,6 +2610,26 @@ fn shutdown_lost_line(target: &str, why: &str) -> String {
         "ptt {target}: the daemon stopped with the key still down and the \
          recording could not be kept ({}); hold the key again once the daemon \
          is back",
+        why.replace('\n', " ")
+    )
+}
+
+/// Written when the daemon stopped during a toggle recording. The take is not
+/// transcribed and not delivered — nobody is there to receive it — so the path
+/// is what makes it recoverable by hand.
+fn toggle_kept_on_shutdown_line(target: &str, path: &str) -> String {
+    format!(
+        "ptt {target}: the daemon stopped during the recording; it is kept at {}",
+        path.replace('\n', " ")
+    )
+}
+
+/// Written when the daemon stopped during a toggle recording and the take
+/// could not even be kept — the recorder refused it.
+fn toggle_shutdown_lost_line(target: &str, why: &str) -> String {
+    format!(
+        "ptt {target}: the daemon stopped during the recording and it could not \
+         be kept ({}); press the key again once the daemon is back",
         why.replace('\n', " ")
     )
 }
@@ -2224,6 +2840,7 @@ pub fn start() -> Result<Outcome, TransportError> {
         ptt: crate::ptt::Settings {
             release_ms: loaded.config.ptt.release_ms,
             min_hold_ms: loaded.config.ptt.min_hold_ms,
+            toggle: loaded.config.ptt.toggle,
         },
         clock: std::sync::Arc::new(crate::ptt::SystemClock::default()),
         activity: std::sync::Mutex::new(Activity::Idle),
@@ -2424,6 +3041,7 @@ pub mod tests_support {
             ptt: crate::ptt::Settings {
                 release_ms: 1000,
                 min_hold_ms: 300,
+                toggle: false,
             },
             clock: std::sync::Arc::clone(take_clock) as std::sync::Arc<dyn crate::ptt::Clock>,
             activity: std::sync::Mutex::new(Activity::Idle),
@@ -2490,6 +3108,7 @@ mod tests {
             ptt: crate::ptt::Settings {
                 release_ms: 1000,
                 min_hold_ms: 300,
+                toggle: false,
             },
             clock: std::sync::Arc::clone(&clock) as std::sync::Arc<dyn crate::ptt::Clock>,
             activity: std::sync::Mutex::new(Activity::Idle),
@@ -2797,6 +3416,7 @@ mod tests {
             ptt: crate::ptt::Settings {
                 release_ms: 1000,
                 min_hold_ms: 300,
+                toggle: false,
             },
             clock: std::sync::Arc::clone(&clock) as std::sync::Arc<dyn crate::ptt::Clock>,
             activity: std::sync::Mutex::new(Activity::Idle),
@@ -3707,6 +4327,7 @@ mod tests {
             ptt: crate::ptt::Settings {
                 release_ms: 1000,
                 min_hold_ms: 300,
+                toggle: false,
             },
             // This test never holds a key; the real clock is the plain choice.
             clock: std::sync::Arc::new(crate::ptt::SystemClock::default()),
@@ -4772,6 +5393,8 @@ mod tests {
         assert_eq!(activity_of(&runtime), Activity::Idle);
     }
 
+    const CANCELLED_P1: &str =
+        "cancelled the recording for w1:p1; nothing was transcribed or delivered";
     const CANCELLED_P2: &str =
         "cancelled the recording for w1:p2; nothing was transcribed or delivered";
 
@@ -5837,7 +6460,13 @@ mod tests {
         answer(&request("dictate", PANE_1), &recorder, &runtime);
         let (reply, _) = answer(&request("ptt", PANE_1), &recorder, &runtime);
         match reply {
-            Reply::Error(why) => assert!(why.contains("dictate"), "names how it ends: {why}"),
+            Reply::Error(why) => {
+                assert!(why.contains("dictate"), "names how it ends: {why}");
+                assert!(
+                    why.contains("before holding the key"),
+                    "hold mode keeps its wording: {why}"
+                );
+            }
             other => panic!("a toggle take must not be taken over by a hold: {other:?}"),
         }
         assert!(runtime.hold.lock().unwrap().is_idle(), "no hold was begun");
@@ -6085,6 +6714,1384 @@ mod tests {
             "and the mechanism holds nothing once the take has landed"
         );
         held.finish();
+    }
+
+    /// A runtime in toggle mode, with the fake clock and a journal the test
+    /// reads back. Recognition is the default fake: "fix the worklog entry".
+    fn toggle_runtime(
+        fake: crate::delivery::tests_support::FakeDeliverer,
+    ) -> (
+        Runtime,
+        std::sync::Arc<crate::ptt::tests_support::TestClock>,
+        std::sync::Arc<RecordingJournal>,
+    ) {
+        let (mut runtime, clock) = runtime_with_clock(fake, false);
+        runtime.ptt.toggle = true;
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        (runtime, clock, journal)
+    }
+
+    #[test]
+    fn a_toggle_recording_runs_ten_minutes_and_ends_on_a_second_press_to_its_first_pane() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-t1-t2"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        // T1: one request, then nothing for ten minutes.
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Live(_)),
+            "the first press starts a recording"
+        );
+        assert!(
+            matches!(activity_of(&runtime), Activity::Recording { target, .. } if target == "w1:p1"),
+            "T14: the indicator shows the recording stage, got {:?}",
+            activity_of(&runtime)
+        );
+        clock.advance(600_000);
+        // Wake the watcher so it decides once at the ten-minute mark: a hold
+        // would have ended on its deadline by now, a toggle recording must not.
+        let parked = clock.waits();
+        runtime.clock.wake();
+        wait_until_ready("the watcher to decide again", || clock.waits() > parked);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Live(_)),
+            "T1: the recording is still running after ten minutes, got {:?}",
+            *hold_of(&runtime)
+        );
+        assert!(fake.calls().is_empty(), "T1: nothing was delivered");
+        assert!(
+            journal.0.lock().unwrap().is_empty(),
+            "T1: no end was journalled: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        // T2: a new press, from another pane, ends it and delivers to the pane
+        // the recording began in.
+        let reply = answer(
+            &request("ptt", br#"{"focused_pane_id":"w1:p9"}"#),
+            &recorder,
+            &runtime,
+        )
+        .0;
+        assert_eq!(reply, Reply::Ok(String::new()));
+        let calls = wait_for_calls(&fake, WITHIN);
+        assert_eq!(
+            calls,
+            vec![crate::delivery::tests_support::Call::Insert(
+                "w1:p1".to_string(),
+                "Fix the worklog entry".to_string()
+            )],
+            "T2: one take runs through the pipeline and lands in the first pane"
+        );
+        wait_for_idle(&runtime);
+        let lines = journal.0.lock().unwrap().clone();
+        let ptt_lines: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with("ptt "))
+            .collect();
+        assert_eq!(
+            ptt_lines,
+            vec!["ptt w1:p1: ended by a second press after 600000 ms"],
+            "the journal names the ended recording once"
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "the take is over and only the press stamp remains"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_held_first_toggle_press_starts_once_and_keeps_recording() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-t3"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        // T3: repeats every 33 ms for three seconds, then nothing.
+        for _ in 0..90 {
+            clock.advance(33);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok("recording for w1:p1".to_string()),
+                "a repeat of the first press is not a new press"
+            );
+        }
+        // A full release gap with the repeats stopped: advance over it, wake
+        // the watcher so it decides at the new time, and wait until it parks
+        // again. A toggle recording is still running.
+        clock.advance(1_000);
+        let parked = clock.waits();
+        runtime.clock.wake();
+        wait_until_ready("the watcher to decide again", || clock.waits() > parked);
+        {
+            let live = hold_of(&runtime);
+            let hold = live
+                .hold()
+                .expect("T3: the recording is still running after the gap");
+            assert_eq!(hold.target, "w1:p1");
+            assert_eq!(hold.pokes, 91, "the start and its ninety repeats");
+        }
+        assert!(fake.calls().is_empty(), "nothing was delivered");
+        assert!(
+            journal.0.lock().unwrap().is_empty(),
+            "no end was journalled: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        // A later, new press ends the one recording that started.
+        clock.advance(1_500);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        let calls = wait_for_calls(&fake, WITHIN);
+        assert_eq!(calls.len(), 1, "one recording ended once: {calls:?}");
+        wait_for_idle(&runtime);
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn repeats_of_the_ending_press_never_start_a_second_recording() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock, journal) = toggle_runtime(fake.clone());
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::BlockingFake {
+            gate: std::sync::Arc::clone(&gate),
+            text: "fix the worklog entry".to_string(),
+        }));
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-t4"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        // A new press after the release gap ends it. The take blocks in
+        // recognition, held there by the gate.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        gate.wait_until_entered();
+        assert!(
+            matches!(
+                activity_of(&runtime),
+                Activity::Working {
+                    target,
+                    stage: Stage::Transcribing,
+                    ..
+                } if target == "w1:p1"
+            ),
+            "T14: the indicator shows the pipeline stage, got {:?}",
+            activity_of(&runtime)
+        );
+
+        // T4: the ending press is held for five seconds while the take is
+        // transcribed. Every repeat is part of that press and starts nothing.
+        for _ in 0..151 {
+            clock.advance(33);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok(String::new()),
+                "a repeat of the ending press must not be refused or start anything"
+            );
+        }
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Ending(_)
+        ));
+        assert!(
+            fake.calls().is_empty(),
+            "nothing is delivered while the take is transcribed"
+        );
+
+        // The take lands.
+        gate.open();
+        let calls = wait_for_calls(&fake, WITHIN);
+        assert_eq!(calls.len(), 1, "the recording ended once: {calls:?}");
+        wait_for_idle(&runtime);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "the ending press is still the remembered press"
+        );
+        assert_eq!(
+            activity_of(&runtime),
+            Activity::Idle,
+            "T14: the indicator returns to idle"
+        );
+
+        // T4: repeats of the same ending press still arrive after delivery and
+        // start nothing.
+        for _ in 0..30 {
+            clock.advance(33);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok(String::new()),
+                "a repeat after delivery starts nothing"
+            );
+        }
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "no second recording began from the ending press's repeats"
+        );
+        assert_eq!(fake.calls().len(), 1, "still one delivery");
+        let lines = journal.0.lock().unwrap().clone();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.as_str() == "ptt w1:p1: ended by a second press after 1000 ms")
+                .count(),
+            1,
+            "the second press reports the recording's length, not its own repeats: {lines:?}"
+        );
+
+        // T5: once those repeats stop and a release gap passes, a new press
+        // starts a new recording.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Live(_)),
+            "T5: a new press starts a new recording"
+        );
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        wait_until_ready("the second delivery", || fake.calls().len() >= 2);
+        assert_eq!(
+            fake.calls().len(),
+            2,
+            "the second recording runs through the pipeline too: {:?}",
+            fake.calls()
+        );
+        wait_for_idle(&runtime);
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_new_press_while_the_last_take_is_transcribed_is_refused_and_names_the_pane() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock, journal) = toggle_runtime(fake.clone());
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::BlockingFake {
+            gate: std::sync::Arc::clone(&gate),
+            text: "fix the worklog entry".to_string(),
+        }));
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-t8"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        gate.wait_until_entered();
+
+        // T8: a new press after the release gap while the take is transcribed.
+        clock.advance(1_000);
+        let expected = "the take recorded for w1:p1 is still being transcribed";
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error(expected.to_string()),
+            "T8: the refusal names the pane and says the take is still being transcribed"
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Ending(_)),
+            "nothing started over the take in the pipeline"
+        );
+        assert_eq!(fake.calls().len(), 0, "nothing was delivered yet");
+        // Its repeat, 33 ms later, is part of that refused press and is not
+        // refused again or started.
+        clock.advance(33);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        // T11: dictate and cancel during the pipeline are refused with the
+        // pipeline's words, naming the pane.
+        for command in ["dictate", "cancel"] {
+            let (reply, _) = answer(&request(command, PANE_1), &recorder, &runtime);
+            assert_eq!(
+                reply,
+                Reply::Error(expected.to_string()),
+                "{command} during the toggle pipeline"
+            );
+        }
+        assert_eq!(
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("ptt "))
+                .count(),
+            1,
+            "the ended line is written once; the refusals are not journalled as ends: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        gate.open();
+        let calls = wait_for_calls(&fake, WITHIN);
+        assert_eq!(calls.len(), 1, "one take, one delivery: {calls:?}");
+        wait_for_idle(&runtime);
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_press_held_across_a_dictation_landing_is_refused_once_and_starts_nothing() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (mut runtime, clock, _journal) = toggle_runtime(fake.clone());
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        runtime.recognition = Ok(Box::new(crate::stt::tests_support::BlockingFake {
+            gate: std::sync::Arc::clone(&gate),
+            text: "fix the worklog entry".to_string(),
+        }));
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-dictation-held"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        clock.advance(5_000);
+        assert_eq!(
+            answer(&dictate_request(), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p2".to_string())
+        );
+        let landing = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&dictate_request(), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+
+        // T8: one press while the dictation is transcribed is refused with
+        // the pane named; its repeats are the same press, not refusals again.
+        let expected = "the take recorded for w1:p2 is still being transcribed";
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error(expected.to_string()),
+            "a press during a dictation's pipeline is refused"
+        );
+        for _ in 0..4 {
+            clock.advance(33);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok(String::new()),
+                "a repeat of the refused press is not refused again"
+            );
+        }
+
+        gate.open();
+        assert!(
+            matches!(
+                landing.join().expect("the dictation finishes"),
+                Reply::Ok(_)
+            ),
+            "the dictation lands"
+        );
+        assert_eq!(fake.calls().len(), 1, "the dictation was delivered once");
+        // The dictation landed while the key is still held: its repeats keep
+        // arriving and must start nothing.
+        for _ in 0..5 {
+            clock.advance(33);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok(String::new()),
+                "a repeat after the dictation landed starts nothing"
+            );
+        }
+        assert!(
+            hold_of(&runtime).is_idle(),
+            "the refused press's repeats left no recording behind: {:?}",
+            *hold_of(&runtime)
+        );
+        assert_eq!(fake.calls().len(), 1, "still one delivery");
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn cancelling_a_press_that_lost_its_device_to_a_dictate_discards_the_dictate_recording() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, _journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move || Box::new(crate::capture::tests_support::OpeningSource(gate))
+            },
+            crate::config::Audio::default(),
+            takes_dir("toggle-cancel-dictate-open"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        let dictate = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&dictate_request(), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        let press = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        wait_until_ready("the press to claim the hold", || {
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Opening(_))
+        });
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string()),
+            "cancel answers while both starts wait on the opening device"
+        );
+        gate.open();
+        assert_eq!(
+            dictate.join().expect("the dictate start finishes"),
+            Reply::Ok("recording for w1:p2".to_string())
+        );
+        assert_eq!(
+            press.join().expect("the press start finishes"),
+            Reply::Ok(CANCELLED_P1.to_string()),
+            "the press whose start lost to the dictation answers as `cancel` did"
+        );
+        wait_for_idle(&runtime);
+        let left = recorder.cancel();
+        assert_eq!(
+            left,
+            Cancelled::NothingRunning,
+            "cancel said Ok for the press, so the recording that really ran is gone"
+        );
+        assert!(
+            hold_of(&runtime).is_idle(),
+            "the refused press is settled: {:?}",
+            *hold_of(&runtime)
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn an_ending_press_from_another_pane_or_unreadable_context_ends_to_the_first_pane() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-t7"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        // One table for the three ending contexts; each row starts a fresh
+        // recording and must deliver to the pane it began in.
+        let rows: Vec<(&[u8], Option<&str>)> = vec![
+            (br#"{"focused_pane_id":"w1:p9"}"#, None),
+            (b"{not json", Some("unreadable")),
+            (br#"{"tab_id":"w1:t1"}"#, Some("no focused pane")),
+        ];
+        for (index, (context, expected_error)) in rows.iter().enumerate() {
+            clock.advance(1_000);
+            assert_eq!(
+                answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+                Reply::Ok("recording for w1:p1".to_string()),
+                "row {index}: the recording starts"
+            );
+            clock.advance(1_000);
+            let reply = answer(&request("ptt", context), &recorder, &runtime).0;
+            match expected_error {
+                None => assert_eq!(reply, Reply::Ok(String::new()), "row {index}"),
+                Some(needle) => match reply {
+                    Reply::Error(why) => assert!(
+                        why.contains(needle),
+                        "row {index}: the keypress reply still says what failed: {why:?}"
+                    ),
+                    other @ Reply::Ok(_) => panic!("row {index}: expected an error, got {other:?}"),
+                },
+            }
+            wait_until_ready("the delivery", || fake.calls().len() > index);
+            wait_for_idle(&runtime);
+            assert_eq!(
+                fake.calls()[index],
+                crate::delivery::tests_support::Call::Insert(
+                    "w1:p1".to_string(),
+                    "Fix the worklog entry".to_string()
+                ),
+                "T7 row {index}: the text lands in the pane the recording began in"
+            );
+        }
+        let lines: Vec<String> = journal
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("ptt "))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), rows.len(), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("ptt w1:p1: ended by a second press after ")),
+            "{lines:?}"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_second_press_while_the_device_opens_ends_the_recording_when_it_opens() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move || Box::new(crate::capture::tests_support::OpeningSource(gate))
+            },
+            crate::config::Audio::default(),
+            takes_dir("toggle-t9"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        let first = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Opening(_)
+        ));
+        // T9: a new press while the device is still opening.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        assert!(
+            matches!(
+                &*hold_of(&runtime),
+                crate::ptt::HoldState::Opening(hold) if hold.end_press.is_some()
+            ),
+            "the ending press is remembered while the device opens"
+        );
+
+        gate.open();
+        assert_eq!(
+            first.join().expect("the opening request finishes"),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        // The watcher ends the take as soon as the device is open.
+        wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "T9: nothing is left recording, got {:?}",
+            *hold_of(&runtime)
+        );
+        assert_eq!(
+            activity_of(&runtime),
+            Activity::Idle,
+            "T9: the indicator is not left recording"
+        );
+        assert_eq!(
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("ptt "))
+                .cloned()
+                .collect::<Vec<String>>(),
+            ["ptt w1:p1: ended by a second press after 1000 ms"],
+            "the press ended the recording it started"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn cancel_during_a_toggle_device_open_discards_the_recording_when_it_opens() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move || Box::new(crate::capture::tests_support::OpeningSource(gate))
+            },
+            crate::config::Audio::default(),
+            takes_dir("toggle-cancel-opening"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+        wait_until_ready("the watcher to park", || clock.waits() >= 1);
+
+        let first = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Opening(_)
+        ));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancelling = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || {
+                let (reply, _) = answer(&request("cancel", b""), &recorder, &runtime);
+                drop(sender.send(reply));
+            })
+        };
+        // T10: cancel answers while the device is still opening, without
+        // holding the hold guard across the open.
+        let reply_while_opening = receiver.recv_timeout(WITHIN);
+        gate.open();
+        let first_reply = first.join().expect("the opening request finishes");
+        cancelling.join().expect("cancel finishes");
+        let cancel_reply =
+            reply_while_opening.expect("cancel must answer while the device is still opening");
+        wait_for_idle(&runtime);
+
+        assert_eq!(cancel_reply, Reply::Ok(CANCELLED_P1.to_string()));
+        assert_eq!(
+            first_reply,
+            Reply::Ok(CANCELLED_P1.to_string()),
+            "the press whose device was opening learns its recording was cancelled"
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "nothing is left for a watcher to end: {:?}",
+            *hold_of(&runtime)
+        );
+        assert_eq!(activity_of(&runtime), Activity::Idle);
+        assert!(
+            matches!(
+                recorder.stop(),
+                Err(crate::capture::CaptureError::NothingRunning)
+            ),
+            "nothing is left recording once the device opened"
+        );
+        assert!(
+            fake.calls().is_empty(),
+            "nothing was transcribed or delivered"
+        );
+        assert!(
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.starts_with("ptt ")),
+            "no recording ended: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        // The next new press after the release gap starts a new recording.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Live(_)
+        ));
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn cancel_after_an_ending_press_while_the_device_opens_discards_the_recording() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move || Box::new(crate::capture::tests_support::OpeningSource(gate))
+            },
+            crate::config::Audio::default(),
+            takes_dir("toggle-cancel-opening-end"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        let first = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new()),
+            "the second press while the device opens ends the recording"
+        );
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Opening(hold) if hold.end_press.is_some()
+        ));
+        // T10a: cancel after the ending press, while the device still opens,
+        // throws the recording away instead of refusing it as pipeline.
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        assert!(
+            matches!(
+                &*hold_of(&runtime),
+                crate::ptt::HoldState::Opening(hold) if hold.cancelled
+            ),
+            "the mark waits on Opening until the device opens: {:?}",
+            *hold_of(&runtime)
+        );
+        gate.open();
+        assert_eq!(
+            first.join().expect("the opening request finishes"),
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        wait_for_idle(&runtime);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "T10a: the cancelled recording is settled: {:?}",
+            *hold_of(&runtime)
+        );
+        assert_eq!(activity_of(&runtime), Activity::Idle);
+        assert!(
+            fake.calls().is_empty(),
+            "T10a: nothing was transcribed or delivered: {:?}",
+            fake.calls()
+        );
+        assert!(
+            journal.0.lock().unwrap().is_empty(),
+            "T10a: nothing was journalled as ended: {:?}",
+            journal.0.lock().unwrap()
+        );
+        assert!(
+            wavs_in(&takes_dir("toggle-cancel-opening-end")).is_empty(),
+            "T10a: the take is thrown away"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_press_or_dictate_while_a_cancelled_recording_is_not_gone_yet_is_refused() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            {
+                let gate = std::sync::Arc::clone(&gate);
+                move || Box::new(crate::capture::tests_support::OpeningSource(gate))
+            },
+            crate::config::Audio::default(),
+            takes_dir("toggle-cancelling-press"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        let first = {
+            let recorder = std::sync::Arc::clone(&recorder);
+            let runtime = std::sync::Arc::clone(&runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        assert!(
+            matches!(
+                &*hold_of(&runtime),
+                crate::ptt::HoldState::Opening(hold) if hold.cancelled
+            ),
+            "cancel marks an opening hold without settling it: {:?}",
+            *hold_of(&runtime)
+        );
+
+        // T10b: a press after the release gap is refused with the cancelling
+        // text, nothing starts, and a second cancel gets the same reply.
+        clock.advance(1_000);
+        let cancelling = "the recording for w1:p1 is still being cancelled; try again in a moment";
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error(cancelling.to_string())
+        );
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        assert_eq!(
+            answer(&request("dictate", PANE_1), &recorder, &runtime).0,
+            Reply::Error(cancelling.to_string())
+        );
+        assert!(
+            matches!(
+                &*hold_of(&runtime),
+                crate::ptt::HoldState::Opening(hold) if hold.cancelled
+            ),
+            "nothing started over the cancelled recording"
+        );
+        // A repeat of that refused press is swallowed, as before.
+        clock.advance(33);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+
+        gate.open();
+        assert_eq!(
+            first.join().expect("the opening request finishes"),
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        wait_for_idle(&runtime);
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Settled(_)
+        ));
+        assert_eq!(activity_of(&runtime), Activity::Idle);
+        assert!(
+            fake.calls().is_empty(),
+            "T10b: nothing transcribed or delivered: {:?}",
+            fake.calls()
+        );
+        assert!(
+            journal.0.lock().unwrap().is_empty(),
+            "{:?}",
+            journal.0.lock().unwrap()
+        );
+
+        // The first new press after the cancelled recording is gone starts a
+        // new recording.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Live(_)
+        ));
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        wait_for_idle(&runtime);
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn a_toggle_press_during_a_dictate_recording_is_refused_in_toggle_words() {
+        let (runtime, _clock, _journal) =
+            toggle_runtime(crate::delivery::tests_support::FakeDeliverer::ok());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = tone_recorder("toggle-during-dictate");
+        let dictate = request("dictate", PANE_1);
+        assert_eq!(
+            answer(&dictate, &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error(
+                "a take is already recording for another action; end it with \
+                 `herdr-voice dictate` first"
+                    .to_string()
+            )
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "the refused toggle press left nothing behind"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_toggle_repeat_is_journalled_as_a_recording_that_continues() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake);
+        let recorder = tone_recorder("toggle-unreadable-repeat");
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        clock.advance(90);
+        let (reply, _) = answer(&request("ptt", b"not json"), &recorder, &runtime);
+        assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+        let lines = journal.0.lock().unwrap();
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with("ptt w1:p1: a repeat could not be read ("))
+            .unwrap_or_else(|| panic!("the unreadable repeat is journalled: {lines:?}"));
+        assert!(
+            line.ends_with("); the recording continues") && !line.contains("the hold continues"),
+            "toggle repeat wording: {line}"
+        );
+    }
+
+    #[test]
+    fn toggle_refusals_never_say_a_key_is_held() {
+        let hold = crate::ptt::Hold {
+            target: "w1:p1".to_string(),
+            cwd: None,
+            agent: None,
+            tab: None,
+            began: 0,
+            last_poke: 0,
+            pokes: 1,
+            end_press: None,
+            cancelled: false,
+        };
+        let mut pending = hold.clone();
+        pending.end_press = Some(0);
+        let mut cancelled = hold.clone();
+        cancelled.cancelled = true;
+        let recording = "recording for w1:p1: press the push-to-talk key again to finish it";
+        let pipeline = "the take recorded for w1:p1 is still being transcribed";
+        let cancelling = "the recording for w1:p1 is still being cancelled; try again in a moment";
+        let rows: Vec<(crate::ptt::HoldState, Option<&str>)> = vec![
+            (crate::ptt::HoldState::Idle, None),
+            (crate::ptt::HoldState::Settled(0), None),
+            (
+                crate::ptt::HoldState::Opening(hold.clone()),
+                Some(recording),
+            ),
+            (crate::ptt::HoldState::Live(hold.clone()), Some(recording)),
+            (crate::ptt::HoldState::Opening(pending), Some(pipeline)),
+            (crate::ptt::HoldState::Ending(hold), Some(pipeline)),
+            (
+                crate::ptt::HoldState::Opening(cancelled.clone()),
+                Some(cancelling),
+            ),
+            (
+                crate::ptt::HoldState::Live(cancelled.clone()),
+                Some(cancelling),
+            ),
+            (crate::ptt::HoldState::Ending(cancelled), Some(cancelling)),
+        ];
+        for (state, expected) in rows {
+            let refused = toggle_refusal(&state);
+            assert_eq!(refused.as_deref(), expected, "state={state:?}");
+            if let Some(why) = refused {
+                assert!(
+                    !why.contains("key is held") && !why.contains("holding for"),
+                    "a toggle refusal never says a key is held: {why}"
+                );
+                assert!(why.contains("w1:p1"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn dictate_is_refused_and_cancel_discards_a_toggle_recording() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-dictate-cancel"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        // T11: dictate is refused during a toggle recording, in toggle words.
+        let expected = "recording for w1:p1: press the push-to-talk key again to finish it";
+        let (reply, _) = answer(&request("dictate", PANE_1), &recorder, &runtime);
+        assert_eq!(reply, Reply::Error(expected.to_string()));
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Live(_)),
+            "dictate leaves the toggle recording running"
+        );
+
+        // T10: cancel throws the recording away, preview and take alike. The
+        // watcher ends it, so the state settles shortly after the reply.
+        let (reply, _) = answer(&request("cancel", b""), &recorder, &runtime);
+        assert_eq!(reply, Reply::Ok(CANCELLED_P1.to_string()));
+        wait_for_idle(&runtime);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "cancel settles the cancelled recording: {:?}",
+            *hold_of(&runtime)
+        );
+        assert_eq!(activity_of(&runtime), Activity::Idle);
+        assert!(
+            fake.calls().is_empty(),
+            "the cancelled take is never delivered: {:?}",
+            fake.calls()
+        );
+        assert!(
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|line| !line.starts_with("ptt ")),
+            "the cancelled take is not journalled as an ended recording: {:?}",
+            journal.0.lock().unwrap()
+        );
+
+        // A repeat of the starting press starts nothing.
+        clock.advance(33);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new()),
+            "a repeat of the cancelled recording's starting press starts nothing"
+        );
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Settled(_)
+        ));
+        assert!(
+            fake.calls().is_empty(),
+            "the cancelled take is never delivered"
+        );
+
+        // The next new press after the release gap starts a new recording, and
+        // that one runs the normal pipeline.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Live(_)),
+            "the next new press starts a new recording"
+        );
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        let calls = wait_for_calls(&fake, WITHIN);
+        wait_for_idle(&runtime);
+        assert_eq!(
+            calls,
+            vec![crate::delivery::tests_support::Call::Insert(
+                "w1:p1".to_string(),
+                "Fix the worklog entry".to_string()
+            )]
+        );
+        assert_eq!(
+            journal
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.starts_with("ptt "))
+                .cloned()
+                .collect::<Vec<String>>(),
+            ["ptt w1:p1: ended by a second press after 1000 ms"]
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[test]
+    fn stopping_the_daemon_with_a_toggle_recording_keeps_the_take_and_names_it() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, clock, journal) = toggle_runtime(fake.clone());
+        let runtime = std::sync::Arc::new(runtime);
+        let recorder = std::sync::Arc::new(tone_recorder("toggle-shutdown"));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        answer(&request("ptt", PANE_1), &recorder, &runtime);
+        clock.advance(400);
+        stop.store(true, Ordering::SeqCst);
+        runtime.clock.wake();
+        clock.advance(1);
+        watcher.join().unwrap();
+
+        assert!(
+            fake.calls().is_empty(),
+            "T12: a daemon going away delivers nothing: {:?}",
+            fake.calls()
+        );
+        assert!(
+            hold_of(&runtime).is_idle(),
+            "T12: the recording is taken and not left for nobody"
+        );
+        let lines = journal.0.lock().unwrap();
+        let kept = lines
+            .iter()
+            .find(|line| line.contains(".wav"))
+            .unwrap_or_else(|| panic!("T12: the kept take is named: {lines:?}"));
+        assert!(
+            kept.starts_with("ptt w1:p1: the daemon stopped during the recording; it is kept at "),
+            "toggle shutdown wording: {kept}"
+        );
+        assert!(
+            !kept.contains("ended by a second press"),
+            "stopping is not a second press: {kept}"
+        );
+        let path = kept.split_once("kept at ").map_or_else(
+            || panic!("the line names where the take is: {kept}"),
+            |(_, path)| path.trim(),
+        );
+        assert!(
+            std::path::Path::new(path).exists(),
+            "T12: the take named by the journal line is on disk: {path}"
+        );
+    }
+
+    #[test]
+    fn stopping_the_daemon_with_a_cancelled_toggle_recording_keeps_nothing() {
+        let fake = crate::delivery::tests_support::FakeDeliverer::ok();
+        let (runtime, _clock, journal) = toggle_runtime(fake.clone());
+        let recorder = tone_recorder("toggle-shutdown-cancelled");
+        let runtime = std::sync::Arc::new(runtime);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert_eq!(
+            answer(&request("cancel", b""), &recorder, &runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        assert!(matches!(
+            &*hold_of(&runtime),
+            crate::ptt::HoldState::Ending(hold) if hold.cancelled
+        ));
+
+        finish_on_shutdown(&recorder, &runtime);
+
+        assert!(
+            journal.0.lock().unwrap().is_empty(),
+            "a cancelled hold names nothing as kept: {:?}",
+            journal.0.lock().unwrap()
+        );
+        assert!(
+            wavs_in(&takes_dir("toggle-shutdown-cancelled")).is_empty(),
+            "a cancelled hold keeps no recording"
+        );
+        assert!(hold_of(&runtime).is_idle(), "the hold is cleared");
+        assert_eq!(activity_of(&runtime), Activity::Idle);
+        assert!(
+            matches!(
+                recorder.stop(),
+                Err(crate::capture::CaptureError::NothingRunning)
+            ),
+            "the cancelled recording was discarded, not left running"
+        );
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    }
+
+    /// A source whose device never opens; counts every attempt so a test can
+    /// see that the next press tries again.
+    struct RefusingSource(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::capture::Source for RefusingSource {
+        fn start(
+            &mut self,
+            _device: Option<&str>,
+            _sink: crate::capture::Sink,
+        ) -> Result<crate::capture::Format, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err("the input device could not be opened".to_string())
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn a_toggle_recording_whose_device_cannot_open_reports_it_and_the_next_press_tries_again() {
+        let (runtime, clock, _journal) =
+            toggle_runtime(crate::delivery::tests_support::FakeDeliverer::ok());
+        let runtime = std::sync::Arc::new(runtime);
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = std::sync::Arc::clone(&attempts);
+        let recorder = std::sync::Arc::new(Recorder::spawn(
+            move || Box::new(RefusingSource(source)),
+            crate::config::Audio::default(),
+            takes_dir("toggle-t13"),
+        ));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error("the input device could not be opened".to_string()),
+            "T13: the device error is reported as today"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(&*hold_of(&runtime), crate::ptt::HoldState::Settled(_)),
+            "T13: nothing is left for the watcher to end"
+        );
+        // T13: the next press after the release gap tries again.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Error("the input device could not be opened".to_string())
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        stop_watcher(&stop, &runtime, &clock, watcher);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_toggle_recording_previews_from_the_first_request_and_delivery_replaces_it() {
+        let herdr = crate::delivery::tests_support::RecordingHerdr::new("toggle-preview");
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let (mut runtime, clock) =
+            runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
+        runtime.deliverer = std::sync::Arc::new(herdr.deliverer());
+        runtime.ptt.toggle = true;
+        runtime.ptt.min_hold_ms = 60_000;
+        runtime.recognition = Ok(fake_recognition(Ok("fix the worklog entry")));
+        let journal = std::sync::Arc::new(RecordingJournal::default());
+        runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+        let preview_clock = with_preview(
+            &mut runtime,
+            std::sync::Arc::new(engine),
+            preview_keys(100),
+            &journal,
+        );
+        let runtime = std::sync::Arc::new(runtime);
+        let feed = crate::capture::tests_support::Feed::default();
+        let recorder = std::sync::Arc::new(fed_recorder("toggle-preview", &feed));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = watcher_for(
+            std::sync::Arc::clone(&recorder),
+            std::sync::Arc::clone(&runtime),
+            std::sync::Arc::clone(&stop),
+        );
+
+        // T6: a single request, so no repeat ever arrives and
+        // `last_poke - began` is 0. The preview must show anyway.
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_preview_parked(&preview_clock, 1);
+        feed.push_tone(2.0);
+        preview_clock.advance(100);
+        wait_preview_parked(&preview_clock, 2);
+        let preview_call = herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]);
+        assert_eq!(
+            herdr.calls(),
+            vec![preview_call.clone()],
+            "T6: the preview shows from the start of a toggle recording"
+        );
+
+        // The second press ends it, well under `min_hold_ms`: that minimum
+        // does not apply to a toggle recording (H3), and delivery replaces the
+        // preview with the final text.
+        clock.advance(1_000);
+        assert_eq!(
+            answer(&request("ptt", PANE_1), &recorder, &runtime).0,
+            Reply::Ok(String::new())
+        );
+        let calls = wait_herdr_calls(&herdr, 3);
+        wait_for_idle(&runtime);
+        assert_eq!(
+            calls,
+            vec![
+                preview_call,
+                erased("w1:p1", 12),
+                herdr_call(&["pane", "send-text", "w1:p1", "Fix the worklog entry"]),
+            ],
+            "T6/H3: delivery replaces the preview and no minimum hold discards the take"
+        );
+        let lines = journal.0.lock().unwrap().clone();
+        assert!(
+            !lines.iter().any(|line| line.contains("too short")),
+            "H3: min_hold_ms does not apply to a toggle recording: {lines:?}"
+        );
+        stop_watcher(&stop, &runtime, &clock, watcher);
     }
 
     /// Drive one hold from keypress to end with the given recogniser, and hand
@@ -8045,6 +10052,44 @@ mod tests {
             recognition: Box<dyn crate::stt::Engine + Send + Sync>,
             engine: std::sync::Arc<dyn crate::stt::SamplesEngine>,
         ) -> Self {
+            Self::build(
+                tag,
+                policy,
+                submit,
+                toasts,
+                keys,
+                recognition,
+                engine,
+                false,
+            )
+        }
+
+        fn new_toggle(
+            tag: &str,
+            policy: &str,
+            submit: bool,
+            toasts: bool,
+            keys: crate::config::Preview,
+            recognition: Box<dyn crate::stt::Engine + Send + Sync>,
+            engine: std::sync::Arc<dyn crate::stt::SamplesEngine>,
+        ) -> Self {
+            Self::build(tag, policy, submit, toasts, keys, recognition, engine, true)
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the rig's knobs are named by the tests that build it"
+        )]
+        fn build(
+            tag: &str,
+            policy: &str,
+            submit: bool,
+            toasts: bool,
+            keys: crate::config::Preview,
+            recognition: Box<dyn crate::stt::Engine + Send + Sync>,
+            engine: std::sync::Arc<dyn crate::stt::SamplesEngine>,
+            toggle: bool,
+        ) -> Self {
             let herdr = crate::delivery::tests_support::RecordingHerdr::with_policy(tag, policy);
             let pane_reader = FakePaneReader::new(tag, "");
             let (mut runtime, clock) =
@@ -8053,6 +10098,7 @@ mod tests {
             runtime.herdr_binary = pane_reader.binary();
             runtime.recognition = Ok(recognition);
             runtime.delivery_settings.toasts = toasts;
+            runtime.ptt.toggle = toggle;
             let journal = std::sync::Arc::new(RecordingJournal::default());
             runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
             let preview_clock = with_preview(&mut runtime, engine, keys, &journal);
@@ -8333,6 +10379,726 @@ mod tests {
             rig.herdr.calls().len(),
             after_cancel,
             "nothing was left to erase"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_toggle_recording_erases_its_live_preview_and_stops_its_poller() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let rig = PreviewRig::new_toggle(
+            "cancel-toggle-preview",
+            "",
+            false,
+            false,
+            preview_keys(100),
+            fake_recognition(Ok("fix the worklog entry")),
+            std::sync::Arc::new(engine),
+        );
+        assert_eq!(
+            rig.ptt(PANE_1),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_preview_parked(&rig.preview_clock, 1);
+        rig.poll(2);
+        let shown = herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]);
+        assert_eq!(rig.herdr.calls(), vec![shown.clone()]);
+        let (reply, _) = answer(&request("cancel", b""), &rig.recorder, &rig.runtime);
+        assert_eq!(reply, Reply::Ok(CANCELLED_P1.to_string()));
+        wait_for_idle(&rig.runtime);
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![shown, erased("w1:p1", 12)],
+            "cancel erases the live preview"
+        );
+        assert_eq!(activity_of(&rig.runtime), Activity::Idle);
+        assert!(
+            matches!(&*hold_of(&rig.runtime), crate::ptt::HoldState::Settled(_)),
+            "the cancelled recording is settled"
+        );
+        assert!(
+            rig.runtime.poller.lock().unwrap().is_none(),
+            "the poller is stopped and taken"
+        );
+        assert!(
+            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            "the live preview's session is gone"
+        );
+        let waits = rig.preview_clock.waits();
+        rig.feed.push_tone(2.0);
+        rig.preview_clock.advance(100);
+        assert_eq!(
+            rig.preview_clock.waits(),
+            waits,
+            "the preview thread ended: nothing polls after cancel"
+        );
+        assert_eq!(
+            rig.herdr.calls().len(),
+            2,
+            "no update is typed after the erase"
+        );
+        assert!(rig
+            .journal
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|line| !line.contains("ended by a second press")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_the_daemon_right_after_a_cancel_erases_the_cancelled_preview() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let mut rig = PreviewRig::new_toggle(
+            "shutdown-cancel-preview",
+            "",
+            false,
+            false,
+            preview_keys(100),
+            fake_recognition(Ok("fix the worklog entry")),
+            std::sync::Arc::new(engine),
+        );
+        assert_eq!(
+            rig.ptt(PANE_1),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_preview_parked(&rig.preview_clock, 1);
+        rig.poll(2);
+        let shown = herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]);
+        assert_eq!(rig.herdr.calls(), vec![shown.clone()]);
+        wait_until_ready("the watcher to park", || rig.clock.waits() >= 2);
+
+        // The daemon stops before the watcher acts on the cancel.
+        rig.stop.store(true, Ordering::SeqCst);
+        assert_eq!(
+            answer(&request("cancel", b""), &rig.recorder, &rig.runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        rig.watcher
+            .take()
+            .expect("the watcher runs")
+            .join()
+            .expect("the watcher ends");
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![shown, erased("w1:p1", 12)],
+            "the cancelled recording's live preview leaves the box as the watcher would erase it"
+        );
+        assert!(rig.runtime.poller.lock().unwrap().is_none());
+        assert!(rig.runtime.preview_sessions.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_ends_the_preview_thread_before_erasing_the_box() {
+        let (engine, _calls) = crate::stt::tests_support::ScriptedSamples::new(&[
+            Ok("spawn worker"),
+            Ok("spawn worker now"),
+        ]);
+        let rig = PreviewRig::new_toggle(
+            "cancel-toggle-preview-order",
+            "",
+            false,
+            false,
+            preview_keys(100),
+            scripted_recognition(&[
+                Err("the model file is not a model"),
+                Ok("fix the worklog entry"),
+            ]),
+            std::sync::Arc::new(engine),
+        );
+        // A first take fails after typing a preview, leaving it kept in the
+        // box; the next take reads that kept preview against the box before
+        // its first update.
+        assert_eq!(
+            rig.ptt(PANE_1),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_preview_parked(&rig.preview_clock, 1);
+        rig.poll(2);
+        rig.clock.advance(1_000);
+        assert_eq!(rig.ptt(PANE_1), Reply::Ok(String::new()));
+        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
+        wait_for_idle(&rig.runtime);
+        rig.set_box("w1:p1", "spawn worker");
+        let shown = herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"]);
+        assert_eq!(rig.herdr.calls(), vec![shown.clone()]);
+
+        // Hold that box read open: the preview thread sits between its stop
+        // check and the update that types into the box, holding no lock over
+        // the deliverer's tracked text.
+        rig.block_reads();
+        rig.clock.advance(1_000);
+        assert_eq!(
+            rig.ptt(PANE_1),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        // The first take's poller was dropped at the end of its stop, which
+        // wakes the preview clock once more; the new poller spends that wake
+        // on an empty tick and parks at the following deadline.
+        wait_preview_parked(&rig.preview_clock, 4);
+        rig.feed.push_tone(2.0);
+        rig.preview_clock.advance(200);
+        wait_until_ready("the preview's box read to start", || rig.read_started());
+
+        // T10c: cancel, a second cancel, a press and `dictate` all answer at
+        // once while the preview's update is held.
+        rig.clock.advance(1_000);
+        let runtime = std::sync::Arc::clone(&rig.runtime);
+        let recorder = std::sync::Arc::clone(&rig.recorder);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let talking = std::thread::spawn(move || {
+            let first = answer(&request("cancel", b""), &recorder, &runtime).0;
+            let second = answer(&request("cancel", b""), &recorder, &runtime).0;
+            let press = answer(&request("ptt", PANE_1), &recorder, &runtime).0;
+            let dictate = answer(&request("dictate", PANE_1), &recorder, &runtime).0;
+            drop(sender.send((first, second, press, dictate)));
+        });
+        let answers = receiver.recv_timeout(WITHIN);
+        if answers.is_err() {
+            rig.unblock_reads();
+        }
+        let (first, second, press, dictate) =
+            answers.expect("cancel and presses answer while the preview's update is held");
+        assert_eq!(first, Reply::Ok(CANCELLED_P1.to_string()));
+        assert_eq!(second, Reply::Ok(CANCELLED_P1.to_string()));
+        let cancelling = "the recording for w1:p1 is still being cancelled; try again in a moment";
+        assert_eq!(press, Reply::Error(cancelling.to_string()));
+        assert_eq!(dictate, Reply::Error(cancelling.to_string()));
+        wait_until_ready("the watcher to stop the preview's poller", || {
+            rig.runtime.poller.lock().unwrap().is_none()
+        });
+        // The watcher's next step after taking the poller is the erase when
+        // it runs before the join, and the join when it runs after; give a
+        // premature erase its chance to reach the herdr record.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while rig.herdr.calls().len() == 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![shown.clone()],
+            "nothing was erased while the preview thread had not made its update"
+        );
+        rig.unblock_reads();
+        talking.join().expect("the talking thread ends");
+        wait_for_idle(&rig.runtime);
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![
+                shown,
+                herdr_call(&["pane", "send-text", "w1:p1", " now"]),
+                erased("w1:p1", 16),
+            ],
+            "the thread's update lands first, then the watcher erases the box"
+        );
+        assert!(
+            rig.runtime.preview_sessions.lock().unwrap().is_empty(),
+            "nothing is left tracked after the erase"
+        );
+    }
+
+    /// A source whose device opens at once unless the test armed a gate for
+    /// the next start, and whose sink the test feeds by hand.
+    #[cfg(unix)]
+    struct GatedFeedSource {
+        next_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::gate::Gate>>>>,
+        sink: std::sync::Arc<std::sync::Mutex<Option<crate::capture::Sink>>>,
+    }
+
+    #[cfg(unix)]
+    impl crate::capture::Source for GatedFeedSource {
+        fn start(
+            &mut self,
+            _device: Option<&str>,
+            sink: crate::capture::Sink,
+        ) -> Result<crate::capture::Format, String> {
+            *self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+            let next_gate = self
+                .next_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(gate) = next_gate {
+                gate.enter();
+            }
+            Ok(crate::capture::Format {
+                rate: 48_000,
+                channels: 1,
+            })
+        }
+
+        fn stop(&mut self) {
+            *self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    /// A toggle-mode preview rig whose recorder can hold a later device open
+    /// on a gate, so a take can be ended while its device is still opening.
+    #[cfg(unix)]
+    struct SlowOpenPreview {
+        runtime: std::sync::Arc<Runtime>,
+        recorder: std::sync::Arc<Recorder>,
+        stop: std::sync::Arc<AtomicBool>,
+        watcher: Option<thread::JoinHandle<()>>,
+        clock: std::sync::Arc<crate::ptt::tests_support::TestClock>,
+        preview_clock: std::sync::Arc<crate::ptt::tests_support::TestClock>,
+        herdr: crate::delivery::tests_support::RecordingHerdr,
+        pane_reader: FakePaneReader,
+        journal: std::sync::Arc<RecordingJournal>,
+        next_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<crate::gate::Gate>>>>,
+        sink: std::sync::Arc<std::sync::Mutex<Option<crate::capture::Sink>>>,
+    }
+
+    #[cfg(unix)]
+    impl SlowOpenPreview {
+        fn new(
+            tag: &str,
+            recognition: Box<dyn crate::stt::Engine + Send + Sync>,
+            preview_engine: std::sync::Arc<dyn crate::stt::SamplesEngine>,
+        ) -> Self {
+            let herdr = crate::delivery::tests_support::RecordingHerdr::new(tag);
+            let pane_reader = FakePaneReader::new(tag, "");
+            let (mut runtime, clock) =
+                runtime_with_clock(crate::delivery::tests_support::FakeDeliverer::ok(), false);
+            runtime.deliverer = std::sync::Arc::new(herdr.deliverer());
+            runtime.herdr_binary = pane_reader.binary();
+            runtime.recognition = Ok(recognition);
+            runtime.ptt.toggle = true;
+            let journal = std::sync::Arc::new(RecordingJournal::default());
+            runtime.journal = Box::new(TestJournal(std::sync::Arc::clone(&journal)));
+            let preview_clock =
+                with_preview(&mut runtime, preview_engine, preview_keys(100), &journal);
+            let runtime = std::sync::Arc::new(runtime);
+            let next_gate = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let sink = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let recorder = std::sync::Arc::new(Recorder::spawn(
+                {
+                    let next_gate = std::sync::Arc::clone(&next_gate);
+                    let sink = std::sync::Arc::clone(&sink);
+                    move || Box::new(GatedFeedSource { next_gate, sink })
+                },
+                crate::config::Audio::default(),
+                takes_dir(tag),
+            ));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let watcher = watcher_for(
+                std::sync::Arc::clone(&recorder),
+                std::sync::Arc::clone(&runtime),
+                std::sync::Arc::clone(&stop),
+            );
+            Self {
+                runtime,
+                recorder,
+                stop,
+                watcher: Some(watcher),
+                clock,
+                preview_clock,
+                herdr,
+                pane_reader,
+                journal,
+                next_gate,
+                sink,
+            }
+        }
+
+        fn ptt(&self, context: &[u8]) -> Reply {
+            answer(&request("ptt", context), &self.recorder, &self.runtime).0
+        }
+
+        fn push_tone(&self, seconds: usize) {
+            let held = self
+                .sink
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sink = held.as_ref().expect("a take is recording").clone();
+            sink.push(crate::capture::Event::Samples(vec![0.3; 48_000 * seconds]));
+        }
+
+        /// One preview poll, waited until the poller is parked again.
+        fn poll(&self, parked: u64) {
+            self.push_tone(2);
+            self.preview_clock.advance(100);
+            wait_preview_parked(&self.preview_clock, parked);
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for SlowOpenPreview {
+        fn drop(&mut self) {
+            if let Some(watcher) = self.watcher.take() {
+                self.stop.store(true, Ordering::SeqCst);
+                self.runtime.clock.wake();
+                self.clock.advance(1);
+                watcher.join().unwrap_or_default();
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn a_failed_toggle_take_leaving_a_kept_preview(rig: &SlowOpenPreview) {
+        assert_eq!(
+            rig.ptt(PANE_1),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_preview_parked(&rig.preview_clock, 1);
+        rig.poll(2);
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])]
+        );
+        rig.clock.advance(1_000);
+        assert_eq!(rig.ptt(PANE_1), Reply::Ok(String::new()));
+        wait_for_journal(&rig.journal, "preview was kept", WITHIN);
+        wait_for_idle(&rig.runtime);
+        assert!(preview_has_text(&rig.runtime, Some("w1:p1")));
+        rig.pane_reader.set_box("w1:p1", "spawn worker typed");
+        rig.clock.advance(1_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_toggle_take_ended_while_its_device_opens_reads_a_kept_preview_before_erasing() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let rig = SlowOpenPreview::new(
+            "toggle-t10d-deliver",
+            scripted_recognition(&[
+                Err("the model file is not a model"),
+                Ok("fix the worklog entry"),
+            ]),
+            std::sync::Arc::new(engine),
+        );
+        a_failed_toggle_take_leaving_a_kept_preview(&rig);
+        let reads_before = rig.pane_reader.calls().len();
+
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        *rig.next_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::clone(&gate));
+        let first = {
+            let recorder = std::sync::Arc::clone(&rig.recorder);
+            let runtime = std::sync::Arc::clone(&rig.runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        rig.push_tone(2);
+        rig.clock.advance(1_000);
+        assert_eq!(rig.ptt(PANE_1), Reply::Ok(String::new()));
+        gate.open();
+        assert_eq!(
+            first.join().expect("the opening request finishes"),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        wait_for_idle(&rig.runtime);
+
+        // T10d: the kept preview is read before anything is erased; the box
+        // changed, so it is left in place and the delivered text follows it.
+        let reads = rig.pane_reader.calls();
+        let lines = rig.journal.0.lock().unwrap().clone();
+        assert!(
+            reads.len() > reads_before,
+            "the box was read: reads_before={reads_before} reads={reads:?} herdr={:?} journal={lines:?}",
+            rig.herdr.calls()
+        );
+        assert_eq!(
+            reads.last(),
+            Some(&herdr_call(&[
+                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+            ])),
+            "the kept preview was verified by reading the box: {reads:?}"
+        );
+        let calls = rig.herdr.calls();
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.get(1).map(String::as_str) == Some("send-keys")),
+            "no backspace was sent blindly: {calls:?}"
+        );
+        assert_eq!(
+            calls.last(),
+            Some(&herdr_call(&[
+                "pane",
+                "send-text",
+                "w1:p1",
+                "Fix the worklog entry"
+            ])),
+            "{calls:?}"
+        );
+        let lines = rig.journal.0.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("preview left in place: pane=w1:p1")),
+            "the changed box left the kept preview in place: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_take_ended_while_its_device_opens_reads_a_kept_preview_before_erasing() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let rig = SlowOpenPreview::new(
+            "toggle-t10d-cancel",
+            scripted_recognition(&[Err("the model file is not a model")]),
+            std::sync::Arc::new(engine),
+        );
+        a_failed_toggle_take_leaving_a_kept_preview(&rig);
+        let reads_before = rig.pane_reader.calls().len();
+
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        *rig.next_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::clone(&gate));
+        let first = {
+            let recorder = std::sync::Arc::clone(&rig.recorder);
+            let runtime = std::sync::Arc::clone(&rig.runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        rig.clock.advance(1_000);
+        assert_eq!(rig.ptt(PANE_1), Reply::Ok(String::new()));
+        assert_eq!(
+            answer(&request("cancel", b""), &rig.recorder, &rig.runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        gate.open();
+        assert_eq!(
+            first.join().expect("the opening request finishes"),
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        wait_for_idle(&rig.runtime);
+
+        let reads = rig.pane_reader.calls();
+        assert!(reads.len() > reads_before, "the box was read: {reads:?}");
+        assert_eq!(
+            reads.last(),
+            Some(&herdr_call(&[
+                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+            ])),
+            "the kept preview was verified by reading the box: {reads:?}"
+        );
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            "the changed box was left alone and nothing was delivered"
+        );
+        let lines = rig.journal.0.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("preview left in place: pane=w1:p1")),
+            "the changed box left the kept preview in place: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("ptt "))
+                .count(),
+            2,
+            "the cancelled take adds no ptt line after the first take's ended and failed lines: {lines:?}"
+        );
+    }
+
+    /// The box holds the kept preview and what the person typed after it, and
+    /// the daemon stops before the cancelled press's device is open.
+    #[cfg(unix)]
+    #[test]
+    fn stopping_the_daemon_while_a_cancelled_press_opens_leaves_typed_text_alone() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let mut rig = SlowOpenPreview::new(
+            "toggle-stop-cancelled-open",
+            scripted_recognition(&[Err("the model file is not a model")]),
+            std::sync::Arc::new(engine),
+        );
+        a_failed_toggle_take_leaving_a_kept_preview(&rig);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        *rig.next_gate.lock().unwrap() = Some(std::sync::Arc::clone(&gate));
+        let press = {
+            let recorder = std::sync::Arc::clone(&rig.recorder);
+            let runtime = std::sync::Arc::clone(&rig.runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        assert_eq!(
+            answer(&request("cancel", b""), &rig.recorder, &rig.runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        rig.stop.store(true, Ordering::SeqCst);
+        rig.runtime.clock.wake();
+        wait_until_ready("the stopping daemon to take the hold", || {
+            hold_of(&rig.runtime).is_idle()
+        });
+        gate.open();
+        press.join().expect("the opening request finishes");
+        rig.watcher
+            .take()
+            .expect("the watcher runs")
+            .join()
+            .expect("the watcher ends");
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            "nothing is erased by count from a box the person typed into"
+        );
+    }
+
+    /// The press lost its device to a `dictate` recording and was cancelled:
+    /// throwing that recording away reads the box, and herdr hangs there.
+    #[cfg(unix)]
+    #[test]
+    fn requests_are_answered_while_a_cancelled_press_clears_a_kept_preview() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let rig = SlowOpenPreview::new(
+            "toggle-cancelled-refused-press",
+            scripted_recognition(&[Err("the model file is not a model")]),
+            std::sync::Arc::new(engine),
+        );
+        a_failed_toggle_take_leaving_a_kept_preview(&rig);
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        *rig.next_gate.lock().unwrap() = Some(std::sync::Arc::clone(&gate));
+        let (replies, answered) = std::sync::mpsc::channel();
+        let send = |command: &'static str, body: &'static [u8]| {
+            let recorder = std::sync::Arc::clone(&rig.recorder);
+            let runtime = std::sync::Arc::clone(&rig.runtime);
+            let replies = replies.clone();
+            thread::spawn(move || {
+                let reply = answer(&request(command, body), &recorder, &runtime).0;
+                replies.send((command, reply)).expect("the test listens");
+            })
+        };
+        let dictate = send("dictate", br#"{"focused_pane_id":"w1:p2"}"#);
+        gate.wait_until_entered();
+        let press = send("ptt", PANE_1);
+        wait_until_ready("the press to claim the hold", || {
+            matches!(&*hold_of(&rig.runtime), crate::ptt::HoldState::Opening(_))
+        });
+        rig.pane_reader.block_reads();
+        assert_eq!(
+            answer(&request("cancel", b""), &rig.recorder, &rig.runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        gate.open();
+        wait_until_ready("the box read to start", || rig.pane_reader.read_started());
+        dictate.join().expect("the dictate start finishes");
+        press.join().expect("the press start finishes");
+        while answered.try_recv().is_ok() {}
+        rig.clock.advance(1_000);
+
+        let cancel = send("cancel", b"");
+        assert_eq!(
+            answered.recv_timeout(crate::client::REPLY_TIMEOUT),
+            Ok(("cancel", Reply::Ok(CANCELLED_P1.to_string()))),
+            "a second cancel does not wait for herdr"
+        );
+        let later = send("ptt", PANE_1);
+        assert_eq!(
+            answered.recv_timeout(crate::client::REPLY_TIMEOUT),
+            Ok(("ptt", Reply::Error(toggle_cancelling_refusal("w1:p1")))),
+            "a press does not wait for herdr"
+        );
+        rig.pane_reader.unblock_reads();
+        cancel.join().expect("the second cancel finishes");
+        later.join().expect("the later press finishes");
+        wait_for_idle(&rig.runtime);
+        assert_eq!(rig.recorder.cancel(), Cancelled::NothingRunning);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_preview_is_erased_by_reading_the_box_when_a_toggle_take_starts_no_preview() {
+        let (engine, _calls) =
+            crate::stt::tests_support::ScriptedSamples::new(&[Ok("spawn worker")]);
+        let rig = SlowOpenPreview::new(
+            "toggle-kept-preview-no-snapshot",
+            scripted_recognition(&[Err("the model file is not a model")]),
+            std::sync::Arc::new(engine),
+        );
+        a_failed_toggle_take_leaving_a_kept_preview(&rig);
+        let reads_before = rig.pane_reader.calls().len();
+
+        // The next press opens its device behind a gate. While the press
+        // waits to be promoted, a second start reaps the take it opened (the
+        // device reported a failure), so the recorder has no snapshot and
+        // `start_preview` starts no poller. The kept preview from the failed
+        // take is still tracked and must not become this take's to erase by
+        // count.
+        let gate = std::sync::Arc::new(crate::gate::Gate::default());
+        *rig.next_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(std::sync::Arc::clone(&gate));
+        let press = {
+            let recorder = std::sync::Arc::clone(&rig.recorder);
+            let runtime = std::sync::Arc::clone(&rig.runtime);
+            thread::spawn(move || answer(&request("ptt", PANE_1), &recorder, &runtime).0)
+        };
+        gate.wait_until_entered();
+        let guard = hold_of(&rig.runtime);
+        rig.sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("the opening take has a sink")
+            .push(crate::capture::Event::Failed("gone".to_string()));
+        gate.open();
+        assert!(
+            matches!(
+                rig.recorder.start("w1:p9", None, None, None),
+                Started::PreviousFailure(_)
+            ),
+            "a start reaching the failed take reaps it"
+        );
+        drop(guard);
+        assert_eq!(
+            press.join().expect("the opening press finishes"),
+            Reply::Ok("recording for w1:p1".to_string())
+        );
+        assert_eq!(
+            answer(&request("cancel", b""), &rig.recorder, &rig.runtime).0,
+            Reply::Ok(CANCELLED_P1.to_string())
+        );
+        wait_for_idle(&rig.runtime);
+
+        let reads = rig.pane_reader.calls();
+        assert!(
+            reads.len() > reads_before,
+            "the kept preview was verified by reading the box: reads_before={reads_before} \
+             reads={reads:?} journal={:?}",
+            rig.journal.0.lock().unwrap()
+        );
+        assert_eq!(
+            reads.last(),
+            Some(&herdr_call(&[
+                "pane", "read", "w1:p1", "--source", "recent", "--lines", "80", "--format", "text",
+            ])),
+            "the failed take's preview was read before anything was erased: {reads:?}"
+        );
+        assert_eq!(
+            rig.herdr.calls(),
+            vec![herdr_call(&["pane", "send-text", "w1:p1", "spawn worker"])],
+            "the changed box was left alone: no blind backspaces"
+        );
+        let lines = rig.journal.0.lock().unwrap().clone();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("preview left in place: pane=w1:p1")),
+            "the changed box left the kept preview in place: {lines:?}"
         );
     }
 
@@ -8943,6 +11709,8 @@ mod tests {
                 began: 0,
                 last_poke: 0,
                 pokes: 1,
+                end_press: None,
+                cancelled: false,
             };
             *runtime.hold.lock().unwrap() = if opening {
                 crate::ptt::HoldState::Opening(hold)
@@ -9798,6 +12566,8 @@ mod tests {
                 began: 0,
                 last_poke: 0,
                 pokes: 1,
+                end_press: None,
+                cancelled: false,
             };
             *runtime.hold.lock().unwrap() = if ending {
                 crate::ptt::HoldState::Ending(hold)
@@ -9832,6 +12602,8 @@ mod tests {
             began: 0,
             last_poke: 0,
             pokes: 1,
+            end_press: None,
+            cancelled: false,
         };
         *runtime.hold.lock().unwrap() = crate::ptt::HoldState::Opening(hold);
         let state = std::sync::Arc::clone(&runtime.hold);
@@ -9861,6 +12633,8 @@ mod tests {
             began: 0,
             last_poke: 0,
             pokes: 1,
+            end_press: None,
+            cancelled: false,
         };
         *runtime.hold.lock().unwrap() = crate::ptt::HoldState::Live(hold);
         let reply = finish_already_running(&recorder, &runtime, "w1:p9");

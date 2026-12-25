@@ -626,6 +626,20 @@ mod tests {
     }
 
     #[test]
+    fn the_ptt_section_lists_toggle_with_its_default() {
+        let ptt = sections()
+            .into_iter()
+            .find(|section| section.name == "ptt")
+            .expect("a ptt section");
+        let toggle = ptt
+            .keys
+            .iter()
+            .find(|key| key.name == "toggle")
+            .expect("toggle is listed like the other [ptt] keys");
+        assert_eq!(toggle.default, Value::Boolean(false));
+    }
+
+    #[test]
     fn the_secrets_are_every_key_called_token() {
         let value = Value::try_from(Config::default()).unwrap();
         let mut named: Vec<(&str, &str)> = Vec::new();

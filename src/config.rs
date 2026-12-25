@@ -235,6 +235,9 @@ pub struct Ptt {
     /// Shorter than this is a tap, not a hold: the recording is discarded
     /// without transcription and the person is told it was a tap.
     pub min_hold_ms: u64,
+    /// Tap to toggle: one press starts a recording with its live preview and
+    /// the next press ends it and delivers. Off keeps hold-to-talk.
+    pub toggle: bool,
 }
 
 impl Default for Ptt {
@@ -242,6 +245,7 @@ impl Default for Ptt {
         Ptt {
             release_ms: 1000,
             min_hold_ms: 300,
+            toggle: false,
         }
     }
 }
@@ -787,6 +791,15 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.ptt.release_ms, 1000);
         assert_eq!(config.ptt.min_hold_ms, 300);
+    }
+
+    #[test]
+    fn the_ptt_toggle_key_defaults_false_and_is_read() {
+        assert!(!Config::default().ptt.toggle);
+        let directory = scratch("ptt-toggle");
+        std::fs::write(directory.join("config.toml"), "[ptt]\ntoggle = true\n").unwrap();
+        let loaded = load(Some(&directory));
+        assert!(loaded.config.ptt.toggle);
     }
 
     #[test]
