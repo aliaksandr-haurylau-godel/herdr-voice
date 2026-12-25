@@ -86,6 +86,10 @@ impl Stt {
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the rewrite table mirrors independent boolean configuration keys"
+)]
 pub struct Rewrite {
     pub engine: String,
     pub agent: String,
@@ -109,6 +113,19 @@ pub struct Rewrite {
     /// model that reasons by default answers at once. `true`, the default,
     /// sends no such field and the server decides.
     pub thinking: bool,
+    /// Whether delivered text that no rewrite engine produced gets the
+    /// deterministic sentence-case pass (`rewrite::case`). Text an engine
+    /// returned is never changed by it.
+    pub sentence_case: bool,
+    /// Whether delivered text that no rewrite engine produced gets the
+    /// spoken-quote pass (`rewrite::quotes`) before sentence-casing. Off by
+    /// default; text an engine returned is never changed by it.
+    pub spoken_quotes: bool,
+    /// Whether the transcript gets the stutter correction (`rewrite::stutters`)
+    /// before any rewrite engine and the spoken-quote and sentence-case passes.
+    /// Off by default; the engine receives the corrected transcript, and its
+    /// answer is never changed by this key.
+    pub stutters: bool,
 }
 
 impl Default for Stt {
@@ -146,6 +163,9 @@ impl Default for Rewrite {
             command: Vec::new(),
             skip_if_plain: true,
             thinking: true,
+            sentence_case: true,
+            spoken_quotes: false,
+            stutters: false,
         }
     }
 }
@@ -455,6 +475,9 @@ mod tests {
         assert_eq!(defaults.stt.http_model, "");
         assert_eq!(defaults.rewrite.engine, "agent");
         assert_eq!(defaults.rewrite.agent, "auto");
+        assert!(defaults.rewrite.sentence_case);
+        assert!(!defaults.rewrite.spoken_quotes);
+        assert!(!defaults.rewrite.stutters);
     }
 
     #[test]
@@ -472,6 +495,63 @@ mod tests {
         assert!(config.rewrite.command.is_empty());
         assert!(config.rewrite.skip_if_plain);
         assert!(config.rewrite.thinking);
+        assert!(config.rewrite.sentence_case);
+        assert!(!config.rewrite.spoken_quotes);
+        assert!(!config.rewrite.stutters);
+    }
+
+    #[test]
+    fn sentence_case_is_on_by_default_and_can_be_switched_off() {
+        assert!(Rewrite::default().sentence_case);
+        let directory = scratch("sentence-case-off");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[rewrite]\nsentence_case = false\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(!loaded.config.rewrite.sentence_case);
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
+    }
+
+    #[test]
+    fn spoken_quotes_is_off_by_default_and_can_be_switched_on() {
+        assert!(!Rewrite::default().spoken_quotes);
+        let directory = scratch("spoken-quotes-on");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[rewrite]\nspoken_quotes = true\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(loaded.config.rewrite.spoken_quotes);
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
+    }
+
+    #[test]
+    fn stutters_is_off_by_default_and_can_be_switched_on() {
+        assert!(!Rewrite::default().stutters);
+        let directory = scratch("stutters-on");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[rewrite]\nstutters = true\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(loaded.config.rewrite.stutters);
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
     }
 
     #[test]
