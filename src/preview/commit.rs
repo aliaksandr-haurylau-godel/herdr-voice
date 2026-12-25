@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn the_overlap_words_are_stripped_from_the_beginning_of_a_partial() {
-        // P4: the last k words of the committed text, repeated at the start
+        // The last k words of the committed text, repeated at the start
         // of the partial, do not reach the display again.
         assert_eq!(strip_overlap("worker tasks", "worker tasks in"), "in");
         assert_eq!(
@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn overlapping_words_are_stripped_even_when_punctuation_changed() {
-        // F2: the commit ends in punctuation; a partial repeating those words
+        // The commit ends in punctuation; a partial repeating those words
         // with the punctuation dropped or moved must not duplicate them.
         let mut commit = Commit::default();
         assert!(!commit.observe("spawn worker tasks.").committed);
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn two_consecutive_partials_with_a_different_prefix_do_not_commit() {
-        // P9, the differing half: the first partial sets the prefix, the
+        // The first partial sets the prefix, the
         // second's prefix is longer, so nothing commits.
         let mut commit = Commit::default();
         let first = commit.observe("first. second");
@@ -279,7 +279,6 @@ mod tests {
 
     #[test]
     fn two_consecutive_partials_with_the_same_prefix_commit_it() {
-        // P9, the identical half.
         let mut commit = Commit::default();
         let first = commit.observe("hello world.");
         assert!(!first.committed, "one sighting is not enough");
@@ -328,7 +327,7 @@ mod tests {
 
     #[test]
     fn committed_text_only_ever_grows_at_its_end() {
-        // P3: successive committed values form a chain of prefixes.
+        // Successive committed values form a chain of prefixes.
         let mut commit = Commit::default();
         let partials = [
             "spawn worker tasks in parallel.",
@@ -390,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_partial_is_sanitized_before_it_reaches_the_display() {
-        // P5 through the commit state: control characters never reach the
+        // Through the commit state too, control characters never reach the
         // display text.
         let mut commit = Commit::default();
         let update = commit.observe("\tfirst\nsecond\r");

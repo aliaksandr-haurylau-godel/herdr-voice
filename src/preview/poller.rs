@@ -1,8 +1,9 @@
 //! The thread that polls the http recognition endpoint while a hold records.
 //!
-//! One thread per take, started when the hold goes live and stopped and joined
-//! before the take is stopped, so no request outlives the take it belongs to
-//! and no request is made on samples the recorder has already drained.
+//! One thread per take, started when the hold goes live. It is asked to stop
+//! before the recorder stops, and joined before the take is transcribed or
+//! discarded. A request cleared to start just before the stop may still go
+//! out; an answer that arrives after the stop is dropped.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,8 +31,8 @@ pub(crate) struct Options {
 pub(crate) struct Poller {
     stop: Arc<AtomicBool>,
     /// Orders a stop request against the poller's decision to start a
-    /// request: taken by both, so a request is either in flight before the
-    /// stop or never starts.
+    /// request: taken by both, so no request is cleared to start after the
+    /// stop. One cleared just before it may still go out.
     handshake: Arc<Mutex<()>>,
     clock: Arc<dyn Clock>,
     thread: Option<JoinHandle<()>>,
@@ -170,8 +171,8 @@ impl Runner {
         let wav_bytes = wav::encode(&samples, resample::TARGET_RATE);
         {
             // The same lock `request_stop` takes: after a stop request this
-            // poller starts no request, and before it the request is already
-            // committed as in flight.
+            // poller clears no request to start, and one cleared before it
+            // counts as in flight.
             let _held = self
                 .handshake
                 .lock()
@@ -323,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_four_second_window_is_polled_and_no_request_starts_under_a_second() {
-        // P1: a 4 s hold is polled at least three times, and every request
+        // A 4 s hold is polled at least three times, and every request
         // carries no more than the take had recorded when it was made.
         let sink = sink();
         let (engine, calls) = ScriptedSamples::new(&[Ok("still speaking")]);
@@ -385,7 +386,7 @@ mod tests {
 
     #[test]
     fn the_first_call_is_prompted_empty_and_the_next_with_the_committed_text() {
-        // P2 and P3: the prompt is the committed text, which starts empty,
+        // The prompt is the committed text, which starts empty,
         // and the prompts form a chain of prefixes.
         let sink = sink();
         let (engine, calls) = ScriptedSamples::new(&[
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn a_partial_reaches_the_display_with_its_control_characters_flattened() {
-        // P5: the published text is the sanitized partial.
+        // The published text is the sanitized partial.
         let sink = sink();
         let (engine, calls) = ScriptedSamples::new(&[Ok("hello\nworld\tagain")]);
         let clock = Arc::new(TestClock::default());
@@ -472,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_failed_request_keeps_the_display_and_is_reported_once_per_take() {
-        // P8: an error leaves the last display text alone, the poller keeps
+        // An error leaves the last display text alone, the poller keeps
         // going, and the failure is recorded once.
         let sink = sink();
         let (engine, calls) = ScriptedSamples::new(&[
@@ -534,7 +535,7 @@ mod tests {
 
     #[test]
     fn stopping_drops_the_answer_of_a_request_in_flight() {
-        // P6: a request in flight when the poller is stopped is awaited for
+        // A request in flight when the poller is stopped is awaited for
         // its own bound and its answer is dropped.
         let sink = sink();
         let gate = Arc::new(crate::gate::Gate::default());
@@ -571,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_request_in_flight_never_holds_the_sink_lock() {
-        // P10: while a request is in flight, the device callback can still
+        // While a request is in flight, the device callback can still
         // push samples into the sink; only the short copy takes the lock.
         let sink = sink();
         let gate = Arc::new(crate::gate::Gate::default());

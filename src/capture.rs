@@ -1332,7 +1332,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_does_not_disturb_the_samples_the_take_stops_with() {
-        // P11 at its source: reading any amount of the take while it records
+        // Reading any amount of the take while it records
         // leaves what the recorder drains at the end byte-for-byte equal.
         let sink = Sink::default();
         let samples = tone(0.3, 1.0);
