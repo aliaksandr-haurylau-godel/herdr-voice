@@ -28,7 +28,10 @@
 /// goes with it, while one after a space starts the quotation, as in
 /// `quote .env unquote`. A run directly after the closing word lands behind the
 /// closing mark, without its `.` and `…` when the quotation already ends in a
-/// sentence terminator. One pair of plain `"` marks comes out, never two in a
+/// sentence terminator, except a run that a following word, path or glob
+/// continues directly (a letter, digit, `/`, `\`, `*` or `_`, as in `.env`,
+/// `../notes.txt` or `.*`): that run stays part of the word, and a space
+/// before it is kept. One pair of plain `"` marks comes out, never two in a
 /// row, and whisper's own marks (`"`, `“`, `”`) touching the converted command
 /// words or inside the span are replaced by it.
 pub(crate) fn spoken_quotes(text: &str) -> String {
@@ -367,6 +370,10 @@ fn push_open_mark(out: &mut String, wrap_open: bool) {
 /// Returns `None` when a whisper mark cannot be replaced without leaving two
 /// marks in a row or an unpaired mark: a mark there closes the converted span
 /// only when `mark_is_open`, and otherwise belongs to the text that follows.
+/// A terminator run touching the closing word lands behind the closing mark
+/// unless a following word, path or glob continues it directly, as in `.env`,
+/// `../notes.txt` or `.*`: such a run stays in the text, and a space before it
+/// is kept.
 fn closer_tail(
     chars: &[char],
     closer_end: usize,
@@ -374,38 +381,58 @@ fn closer_tail(
     mark_is_open: bool,
 ) -> Option<(String, usize)> {
     let mut tail = String::new();
-    let mut i = closer_end;
-    let touching = mark_run(chars, i);
-    if touching > 0 {
-        if touching > 1 || !mark_is_open {
-            return None;
-        }
-        i += touching;
-    }
+    let mut i = skip_mark(chars, closer_end, mark_is_open)?;
     if chars.get(i).is_some_and(|&c| matches!(c, ',' | ':')) {
         i += 1;
     }
-    while let Some(&c) = chars.get(i).filter(|&&c| is_terminator(c)) {
-        if !(ends_terminator && matches!(c, '.' | '\u{2026}')) {
-            tail.push(c);
+    if !terminator_run_starts_word(chars, i) {
+        while let Some(&c) = chars.get(i).filter(|&&c| is_terminator(c)) {
+            if !(ends_terminator && matches!(c, '.' | '\u{2026}')) {
+                tail.push(c);
+            }
+            i += 1;
         }
-        i += 1;
     }
-    let trailing = mark_run(chars, i);
-    if trailing > 0 {
-        if trailing > 1 || !mark_is_open {
-            return None;
-        }
-        i += trailing;
-    }
+    i = skip_mark(chars, i, mark_is_open)?;
     let space_start = i;
     while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
     }
-    if i > space_start && chars.get(i).is_some_and(|&c| !is_terminator(c)) {
+    let keep_space = i > space_start
+        && chars
+            .get(i)
+            .is_some_and(|&c| !is_terminator(c) || terminator_run_starts_word(chars, i));
+    if keep_space {
         tail.push(' ');
     }
     Some((tail, i))
+}
+
+/// Consumes one whisper mark at `i` when it may be replaced by the closing
+/// mark of the converted span, returning the position after it. Any other
+/// mark there cannot be replaced without leaving two marks in a row or an
+/// unpaired mark.
+fn skip_mark(chars: &[char], i: usize, mark_is_open: bool) -> Option<usize> {
+    match mark_run(chars, i) {
+        0 => Some(i),
+        1 if mark_is_open => Some(i + 1),
+        _ => None,
+    }
+}
+
+/// Whether the terminator run starting at `start` belongs to a word, path or
+/// glob such as `.env`, `../notes.txt`, `.\notes.txt` or `.*`: a letter,
+/// digit, `/`, `\`, `*` or `_` directly after the run continues it, while a
+/// run followed by space, the end or a quote mark is punctuation.
+fn terminator_run_starts_word(chars: &[char], start: usize) -> bool {
+    let mut end = start;
+    while chars.get(end).is_some_and(|&c| is_terminator(c)) {
+        end += 1;
+    }
+    end > start
+        && chars
+            .get(end)
+            .is_some_and(|&c| is_word_char(c) || matches!(c, '/' | '\\' | '*'))
 }
 
 fn mark_run(chars: &[char], mut i: usize) -> usize {
@@ -536,6 +563,15 @@ mod tests {
             ),
             ("say quote hello unquote...", "say \"hello\"..."),
             ("Say \"quote hello unquote...\"", "Say \"hello\"..."),
+            ("quote hello unquote .env", "\"hello\" .env"),
+            (
+                "open quote hello unquote ../notes.txt",
+                "open \"hello\" ../notes.txt",
+            ),
+            ("say \"hello\" unquote .env", "say \"hello\" .env"),
+            ("quote hello unquote . Next", "\"hello\". Next"),
+            ("quote hello unquote ?", "\"hello\"?"),
+            ("quote hello unquote ...", "\"hello\"..."),
         ] {
             assert_eq!(spoken_quotes(input), expected, "{input:?}");
         }
