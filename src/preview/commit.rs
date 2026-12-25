@@ -8,6 +8,7 @@
 //! overlap removed.
 
 use super::sanitize::sanitize;
+use crate::rewrite::case::{is_closing, is_opening};
 
 /// The committed text and the sentence-terminated prefix seen last, for one
 /// take.
@@ -83,11 +84,6 @@ fn append(committed: &mut String, sentence: &str) {
     committed.push_str(sentence);
 }
 
-/// Whether `c` closes a sentence when it directly follows its terminator.
-fn is_closing(c: char) -> bool {
-    matches!(c, '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '»')
-}
-
 /// The longest prefix of `partial` that ends in a sentence terminator: a `.`,
 /// `?` or `!` followed by whitespace, the end, or a closing quote or bracket,
 /// which is then part of the prefix too. A dot inside a word — a file name, a
@@ -124,10 +120,12 @@ pub(crate) fn sentence_prefix(partial: &str) -> Option<&str> {
 ///
 /// The window a request is made from begins `overlap_ms` before the last
 /// commit, so the engine hears those words again and repeats them. Words are
-/// compared without their sentence punctuation and without case, because a
-/// second pass may punctuate or capitalize the same word differently.
-/// `partial` is expected sanitized (single spaces, trimmed), so joining what is
-/// left with one space returns the same text.
+/// compared without their sentence punctuation, quotation and bracket marks,
+/// and without case, because a second pass may punctuate, quote or capitalize
+/// the same word differently. A token with no word left in it is compared
+/// without sentence punctuation at its ends only. `partial` is expected
+/// sanitized (single spaces, trimmed), so joining what is left with one space
+/// returns the same text.
 pub(crate) fn strip_overlap(committed: &str, partial: &str) -> String {
     let committed_words: Vec<&str> = committed.split_whitespace().collect();
     let partial_words: Vec<&str> = partial.split_whitespace().collect();
@@ -135,10 +133,7 @@ pub(crate) fn strip_overlap(committed: &str, partial: &str) -> String {
     for k in (1..=most).rev() {
         let tail = &committed_words[committed_words.len() - k..];
         let head = &partial_words[..k];
-        let same = tail
-            .iter()
-            .zip(head)
-            .all(|(a, b)| word_core(a) == word_core(b));
+        let same = tail.iter().zip(head).all(|(a, b)| same_word(a, b));
         if same {
             return partial_words[k..].join(" ");
         }
@@ -146,10 +141,40 @@ pub(crate) fn strip_overlap(committed: &str, partial: &str) -> String {
     partial_words.join(" ")
 }
 
-/// A word without the sentence punctuation at its ends, lower-cased.
+/// Whether two words are the same word: equal once the sentence punctuation,
+/// quotation and bracket marks at their ends and case are set aside. When
+/// both tokens have no word left in them, they are compared without sentence
+/// punctuation at their ends only, so `?` equals `.` while `)` does not equal
+/// `(`.
+fn same_word(left: &str, right: &str) -> bool {
+    let left_core = word_core(left);
+    let right_core = word_core(right);
+    if left_core.is_empty() && right_core.is_empty() {
+        return punctuation_core(left) == punctuation_core(right);
+    }
+    left_core == right_core
+}
+
+/// A word without the sentence punctuation, quotation and bracket marks at its
+/// ends, lower-cased.
 fn word_core(word: &str) -> String {
-    word.trim_matches(|c: char| matches!(c, '.' | '?' | '!' | ',' | ';' | ':'))
-        .to_lowercase()
+    word.trim_matches(is_word_edge).to_lowercase()
+}
+
+/// A word without the sentence punctuation at its ends, lower-cased.
+fn punctuation_core(word: &str) -> String {
+    word.trim_matches(is_sentence_punctuation).to_lowercase()
+}
+
+/// Whether `c` is sentence punctuation or an opening or closing quotation or
+/// bracket mark.
+fn is_word_edge(c: char) -> bool {
+    is_sentence_punctuation(c) || is_opening(c) || is_closing(c)
+}
+
+/// Whether `c` is sentence punctuation.
+fn is_sentence_punctuation(c: char) -> bool {
+    matches!(c, '.' | '?' | '!' | ',' | ';' | ':')
 }
 
 #[cfg(test)]
@@ -202,6 +227,49 @@ mod tests {
     }
 
     #[test]
+    fn the_overlap_is_stripped_across_quotation_and_bracket_marks() {
+        let rows = [
+            // Equal non-empty cores match in either direction across quote,
+            // bracket, sentence-punctuation and case differences.
+            ("He said \"hi.\"", "hi. next", "next"),
+            ("He said 'hi.'", "hi. next", "next"),
+            ("He said “hi.”", "hi. next", "next"),
+            ("He said ‘hi.’", "hi. next", "next"),
+            ("He said «hi.»", "hi. next", "next"),
+            ("see (the docs.)", "the docs. now", "now"),
+            ("see [the docs.]", "the docs. now", "now"),
+            ("see {the docs.}", "the docs. now", "now"),
+            ("He said hi.", "\"hi.\" next", "next"),
+            ("He said hi.", "“hi.” next", "next"),
+            ("see the docs.", "(the docs.) now", "now"),
+            ("see the docs.", "«the docs.» now", "now"),
+            // Two tokens without a word match when only their sentence
+            // punctuation differs, also between real words.
+            ("Bonjour ?", "Bonjour ? comment", "comment"),
+            ("see the docs .", "see the docs . next.", "next."),
+            ("see ( the docs )", "the docs ) next", "next"),
+            ("Il a dit « bonjour » .", "« bonjour » . suite", "suite"),
+            ("He said ' hi '", "' hi ' next", "next"),
+            ("He said \"...\"", "\"...\" next", "next"),
+            ("see the docs .", ". next", "next"),
+            ("see the docs .", "? next", "next"),
+            ("see the docs )", ") next", "next"),
+            // Different marks or a real word do not match an empty core.
+            ("see the docs )", "( next", "( next"),
+            ("see the docs )", "] next", "] next"),
+            ("see the docs )", "next", "next"),
+            ("see the docs )", "docs next", "docs next"),
+        ];
+        for (committed, partial, expected) in rows {
+            assert_eq!(
+                strip_overlap(committed, partial),
+                expected,
+                "committed {committed:?}, partial {partial:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_sentence_prefix_is_the_longest_prefix_ending_in_a_terminator() {
         assert_eq!(
             sentence_prefix("first. second? third"),
@@ -221,6 +289,16 @@ mod tests {
             sentence_prefix("ends.\")"),
             Some("ends.\")"),
             "a run of closing brackets stays with the sentence"
+        );
+        assert_eq!(
+            sentence_prefix("say `hi.`"),
+            Some("say `hi.`"),
+            "a backtick closes a sentence"
+        );
+        assert_eq!(
+            sentence_prefix("Il a dit ‹hi.›"),
+            Some("Il a dit ‹hi.›"),
+            "a single guillemet closes a sentence"
         );
         assert_eq!(
             sentence_prefix("open src/main.rs and"),
@@ -323,6 +401,19 @@ mod tests {
         assert!(!commit.observe("still speaking").committed);
         assert!(!commit.observe("still speaking").committed);
         assert_eq!(commit.committed(), "");
+    }
+
+    #[test]
+    fn a_repeated_mark_only_partial_does_not_grow_the_committed_text() {
+        let mut commit = Commit::default();
+        assert!(!commit.observe(".").committed);
+        assert!(commit.observe(".").committed);
+        for _ in 0..4 {
+            let update = commit.observe(".");
+            assert!(!update.committed);
+            assert_eq!(update.display, ".");
+        }
+        assert_eq!(commit.committed(), ".");
     }
 
     #[test]

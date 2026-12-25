@@ -88,14 +88,14 @@ fn is_terminator(c: char) -> bool {
     matches!(c, '.' | '?' | '!')
 }
 
-fn is_opening(c: char) -> bool {
+pub(crate) fn is_opening(c: char) -> bool {
     matches!(
         c,
         '"' | '\'' | '(' | '[' | '{' | '`' | '\u{00AB}' | '\u{2018}' | '\u{201C}' | '\u{2039}'
     )
 }
 
-fn is_closing(c: char) -> bool {
+pub(crate) fn is_closing(c: char) -> bool {
     matches!(
         c,
         '"' | '\'' | ')' | ']' | '}' | '`' | '\u{00BB}' | '\u{2019}' | '\u{201D}' | '\u{203A}'
