@@ -3182,3 +3182,25 @@ The colour snippet in `docs/design.md`, section 6, now with `starts_with` rules 
 The same three points as the section above: how the marks look on screen to a person
 (the owner watched an earlier demonstration of the revision-1 forms, not these), real
 engines, and Linux and Windows.
+
+## The preview's request budget, for issue #125
+
+Measured on Linux (2026-12-21) against a local whisper.cpp `whisper-server` (Vulkan
+GPU, `large-v3-turbo` q8_0, `--beam-size 5`), the endpoint `[stt] engine = "http"`
+posts to. Request: the multipart form the `http` engine sends (`file` = 16 kHz mono
+WAV, `language`, `prompt`, `response_format = json`); clips cut from a real 4.1 s
+dictation take.
+
+| clip | `language` | Wall time | Runs |
+|---|---|---|---|
+| 4.1 s | `auto` | 0.20 s | 3 |
+| 4.1 s | `en` | 0.13 s | 2 |
+| 2.0 s | `auto` | 0.18 s | 2 |
+
+The fixed cost is the language detection pass: `language = en` saves about 0.07 s per
+request. A 0.75 s `poll_ms` with a 2 s bound leaves the endpoint roughly six times the
+observed latency per poll.
+
+Not verified: a live hold through the installed plugin, herdr and a microphone — the
+row was verified with a fake herdr, a fake engine and a fake clock only; other
+servers, models and hardware were not tried.

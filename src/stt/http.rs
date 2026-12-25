@@ -17,6 +17,10 @@ use crate::http_failure::{body_note, Cause};
 /// reason `src/rewrite/http.rs`'s own `TIMEOUT` exists.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The bound on one preview request (`docs/design.md`, "Bounds on outward
+/// calls"): short enough that `end_take`'s join never waits past it.
+pub(crate) const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// The fixed boundary string for the request's `multipart/form-data` body.
 const BOUNDARY: &str = "----herdr-voice-boundary";
 
@@ -36,6 +40,12 @@ impl HttpEngine {
         HttpEngine::with_timeout(url, token, model, language, TIMEOUT)
     }
 
+    /// The engine a take's live preview posts to: the same endpoint as the
+    /// take's own, bounded at [`PREVIEW_TIMEOUT`].
+    pub(crate) fn preview(url: String, token: String, model: String, language: String) -> Self {
+        Self::with_timeout(url, token, model, language, PREVIEW_TIMEOUT)
+    }
+
     pub fn with_timeout(
         url: String,
         token: String,
@@ -46,9 +56,13 @@ impl HttpEngine {
         // A dedicated agent, not the crate's shared default one: with pooling
         // disabled, this take's connection is never reused and never confused
         // with a later one, the same reason `rewrite::http::HttpEngine` does
-        // this.
+        // this. `timeout_connect` is set as well because ureq's default
+        // connect timeout is 30 seconds and outranks `.timeout()`, which would
+        // leave a preview's 2-second bound unguarding a connect that never
+        // answers.
         let agent = ureq::AgentBuilder::new()
             .timeout(timeout)
+            .timeout_connect(timeout)
             .max_idle_connections_per_host(0)
             .build();
         HttpEngine {
@@ -58,6 +72,53 @@ impl HttpEngine {
             language,
             timeout,
             agent,
+        }
+    }
+
+    /// Posts one WAV, header and all, to the endpoint and reads `text` out of
+    /// the answer.
+    fn post(&self, audio_bytes: &[u8], bias: &str) -> Result<String, EngineError> {
+        let body = build_body(audio_bytes, &self.model, &self.language, bias);
+
+        let mut request = self.agent.post(&self.url).set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+        );
+        if !self.token.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {}", self.token));
+        }
+
+        let response = request.send_bytes(&body).map_err(|e| {
+            EngineError::Http(HttpError::Failed {
+                url: self.url.clone(),
+                cause: Cause::from_ureq(e, self.timeout),
+            })
+        })?;
+
+        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
+        let mut text = String::new();
+        response
+            .into_reader()
+            .read_to_string(&mut text)
+            .map_err(|e| {
+                EngineError::Http(HttpError::Unreadable {
+                    url: self.url.clone(),
+                    detail: e.to_string(),
+                })
+            })?;
+        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("{e}; {}", body_note(&text)),
+            })
+        })?;
+
+        match parsed.get("text").and_then(|t| t.as_str()) {
+            Some(transcript) => Ok(transcript.to_string()),
+            None => Err(EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("no text string in the response body; {}", body_note(&text)),
+            })),
         }
     }
 }
@@ -137,49 +198,13 @@ impl Engine for HttpEngine {
                 detail: e.to_string(),
             })
         })?;
+        self.post(&audio_bytes, bias)
+    }
+}
 
-        let body = build_body(&audio_bytes, &self.model, &self.language, bias);
-
-        let mut request = self.agent.post(&self.url).set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={BOUNDARY}"),
-        );
-        if !self.token.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {}", self.token));
-        }
-
-        let response = request.send_bytes(&body).map_err(|e| {
-            EngineError::Http(HttpError::Failed {
-                url: self.url.clone(),
-                cause: Cause::from_ureq(e, self.timeout),
-            })
-        })?;
-
-        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
-        let mut text = String::new();
-        response
-            .into_reader()
-            .read_to_string(&mut text)
-            .map_err(|e| {
-                EngineError::Http(HttpError::Unreadable {
-                    url: self.url.clone(),
-                    detail: e.to_string(),
-                })
-            })?;
-        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("{e}; {}", body_note(&text)),
-            })
-        })?;
-
-        match parsed.get("text").and_then(|t| t.as_str()) {
-            Some(transcript) => Ok(transcript.to_string()),
-            None => Err(EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("no text string in the response body; {}", body_note(&text)),
-            })),
-        }
+impl super::SamplesEngine for HttpEngine {
+    fn transcribe_wav(&self, wav: &[u8], bias: &str) -> Result<String, EngineError> {
+        self.post(wav, bias)
     }
 }
 
@@ -696,6 +721,51 @@ mod tests {
         }
         .describe("http://h/v1");
         assert!(message.contains("within 30 seconds"), "got {message}");
+    }
+
+    #[test]
+    fn the_preview_engine_holds_the_two_second_bound() {
+        let engine = HttpEngine::preview(
+            "http://h/v1".to_string(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+        );
+        assert_eq!(engine.timeout, Duration::from_secs(2));
+        assert_eq!(PREVIEW_TIMEOUT, Duration::from_secs(2));
+        let message = Cause::TimedOut {
+            bound: engine.timeout,
+        }
+        .describe("http://h/v1");
+        assert!(message.contains("within 2 seconds"), "got {message}");
+    }
+
+    #[test]
+    fn samples_in_memory_are_posted_as_the_file_field_with_the_prompt() {
+        let (url, handle) = respond_once(r#"{"text":"partial text"}"#);
+        let engine = HttpEngine::preview(
+            url,
+            String::new(),
+            "whisper-1".to_string(),
+            "en".to_string(),
+        );
+        let wav = b"RIFF-in-memory-wav-bytes";
+        let text = super::super::SamplesEngine::transcribe_wav(&engine, wav, "committed text")
+            .expect("text");
+        assert_eq!(text, "partial text");
+        let request = handle.join().expect("server thread");
+        assert!(
+            request.contains("RIFF-in-memory-wav-bytes"),
+            "the in-memory WAV is the file field: {request}"
+        );
+        assert!(
+            request.contains("name=\"prompt\"\r\n\r\ncommitted text\r\n"),
+            "the prompt field carries the committed text: {request}"
+        );
+        assert!(
+            request.contains("name=\"language\"\r\n\r\nen\r\n"),
+            "the configured language is sent: {request}"
+        );
     }
 
     #[test]

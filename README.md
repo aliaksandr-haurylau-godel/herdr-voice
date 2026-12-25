@@ -19,6 +19,7 @@ submitted for you.
   technical terms and file names survive.
 - **Inserts, never sends.** The text lands in the input box. Stack several takes,
   edit them, send when you are ready.
+- **Live preview.** With `[preview] enabled` and `[stt] engine = "http"`, holding a key shows the transcript in the input box while you speak, and the finished transcript replaces it on release; a failed transcription keeps the preview and says so.
 - **Swappable engines.** Speech recognition runs locally by default, or through any
   Whisper-compatible endpoint, or through a command you name. The rewrite stage uses
   a coding-agent command-line tool found in `PATH`, an OpenAI-compatible endpoint, or
@@ -75,13 +76,7 @@ microphone takes effect when herdr is restarted, and the popup says so. Tokens a
 never shown, only whether they are set, and the two `command` lists are changed in
 the file.
 
-A rewrite model that reasons before it answers (some local models do by default) can
-take several seconds for a short transcript. For `[rewrite] engine = "http"`, set
-`thinking = false` in `[rewrite]` and the request carries `"reasoning_effort": "none"`;
-the default, `true`, sends no such field and the server decides. The field has been
-checked against LM Studio only; a server that does not accept it refuses the request,
-the take falls back to the unrewritten text, and the message names this key — set it
-back to `true`.
+A rewrite model that reasons before it answers (some local models do by default) can take several seconds for a short transcript. For `[rewrite] engine = "http"`, set `thinking = false` in `[rewrite]` and the request carries `"reasoning_effort": "none"`; the default, `true`, sends no such field and the server decides. The field has been checked against LM Studio only; a server that does not accept it refuses the request, the take falls back to the text without the engine's rewrite (sentence-cased when `[rewrite] sentence_case` is on), and the message names this key — set it back to `true`.
 
 If you used this plugin before its id became `herdr-voice`, your bindings name
 an id that no longer exists and the keys do nothing. The daemon says so once
