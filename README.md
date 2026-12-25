@@ -80,6 +80,9 @@ A rewrite model that reasons before it answers (some local models do by default)
 `[rewrite] spoken_quotes = true` turns a spoken "quote ... unquote" into quotation
 marks. English only.
 
+`[rewrite] stutters = true` drops a phrase that is started again: "for the changes, for
+the local changes" becomes "for the local changes". English only.
+
 If you used this plugin before its id became `herdr-voice`, your bindings name
 an id that no longer exists and the keys do nothing. The daemon says so once
 when herdr starts it, naming the keys, and `setup` offers to repair them: it
