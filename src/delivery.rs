@@ -296,14 +296,27 @@ pub mod tests_support {
     use super::{Deliverer, DeliveryError};
     use std::sync::{Arc, Mutex};
 
+    /// A process-wide instance number in every scratch path, so two fixtures
+    /// that reuse a tag in one test process never share a directory.
+    #[cfg(unix)]
+    static NEXT_SCRATCH_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(unix)]
+    fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+        let instance = NEXT_SCRATCH_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "herdr-voice-{prefix}-{tag}-{}-{instance}",
+            std::process::id()
+        ))
+    }
+
     /// A script that sleeps thirty seconds when its first argument is one of
     /// `subcommands` (`"*"` means any), and exits 0 otherwise. Written the way
     /// the recorder in this file's tests is: through `script_fixture`, which returns
     /// only once the script can be executed.
     #[cfg(unix)]
     pub fn herdr_that_hangs_on(tag: &str, subcommands: &[&str]) -> String {
-        let dir =
-            std::env::temp_dir().join(format!("herdr-voice-hang-{tag}-{}", std::process::id()));
+        let dir = scratch_dir("hang", tag);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create scratch");
         let script = dir.join("herdr.sh");
@@ -393,9 +406,11 @@ pub mod tests_support {
     }
 
     /// A fake `herdr` that appends every call's argv to a file, a `--- call ---`
-    /// line before each call and one argument per line, and can run extra shell
-    /// after recording a call to fail or stall it. Unix only: the recorder is a
-    /// shell script, as `src/delivery.rs`'s own recorder is.
+    /// line before each call and one argument per line, a `--- call end ---`
+    /// line after the last, and can run extra shell after recording a call to
+    /// fail or stall it. A call missing its end line is still being written and
+    /// is not returned yet. Unix only: the recorder is a shell script, as
+    /// `src/delivery.rs`'s own recorder is.
     #[cfg(unix)]
     pub(crate) struct RecordingHerdr {
         dir: std::path::PathBuf,
@@ -412,10 +427,7 @@ pub mod tests_support {
         /// `policy` is shell run after the call is recorded and before the
         /// exit status: a non-zero `exit` from it fails the call.
         pub(crate) fn with_policy(tag: &str, policy: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "herdr-voice-recording-herdr-{tag}-{}",
-                std::process::id()
-            ));
+            let dir = scratch_dir("recording-herdr", tag);
             std::fs::remove_dir_all(&dir).unwrap_or_default();
             std::fs::create_dir_all(&dir).expect("scratch dir");
             let script = dir.join("herdr.sh");
@@ -423,7 +435,7 @@ pub mod tests_support {
             crate::script_fixture::write_executable(
                 &script,
                 &format!(
-                    "#!/bin/sh\n{{\nprintf '%s\\n' '--- call ---'\nprintf '%s\\n' \"$@\"\n}} >> {out:?}\n{policy}\nexit 0\n"
+                    "#!/bin/sh\n{{\nprintf '%s\\n' '--- call ---'\nprintf '%s\\n' \"$@\"\nprintf '%s\\n' '--- call end ---'\n}} >> {out:?}\n{policy}\nexit 0\n"
                 ),
             );
             Self { dir, script, out }
@@ -437,12 +449,15 @@ pub mod tests_support {
             super::HerdrDeliverer::with_binary(self.binary())
         }
 
-        /// Every recorded call's argv, in order.
+        /// Every finished call's argv, in order.
         pub(crate) fn calls(&self) -> Vec<Vec<String>> {
             let text = std::fs::read_to_string(&self.out).unwrap_or_default();
             text.split("--- call ---\n")
-                .filter(|chunk| !chunk.is_empty())
-                .map(|chunk| chunk.lines().map(str::to_string).collect())
+                .skip(1)
+                .filter_map(|chunk| {
+                    let args = chunk.strip_suffix("--- call end ---\n")?;
+                    Some(args.lines().map(str::to_string).collect())
+                })
                 .collect()
         }
     }
