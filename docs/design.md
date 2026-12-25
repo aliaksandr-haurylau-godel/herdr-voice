@@ -222,12 +222,14 @@ gives silence: it is delivered as usual, its recording is kept, and the reply, t
 journal and, with `[ui] toasts` on, a toast say that it is probably not speech
 and where the recording is.
 
-With preview on, the display text is typed into the hold's pinned pane as it changes: each update is compared with the last display text that reached the pane by common grapheme prefix, and only the graphemes that differ are erased with a single `herdr pane send-keys <pane> ...` call carrying one `backspace` argument per erased grapheme cluster, and only the new suffix is typed with `herdr pane send-text <pane> <suffix>`; unchanged text sends nothing, and a last word the new text extends is erased and typed again whole. The text sent carries no carriage return, newline or tab, and no key other than `backspace` is ever sent. Before the final text is inserted or submitted, a live take's own preview is erased with one `send-keys` naming the graphemes of the last display text that reached the pane; a failed preview call during a live take is journaled once per take and the take goes on, and only calls that succeeded count toward the erase. Preview sessions are tracked per pane, so a preview kept after a failed take stays tracked across a take in another pane. Before a kept preview is erased or replaced — by `cancel`, by a dictate into that pane, or by a new hold in the same pane on its first display update (and before its final erase when it never updated the preview) — the daemon reads the pane's recent text with `herdr pane read <pane> --source recent --lines 80 --format text` (bounded at 5 seconds) and erases or replaces only the part of the sent preview the box still ends with: the whole tracked count when the box still ends with the sent text, only the matched prefix's graphemes when the person deleted the rest by hand, and nothing when the box changed otherwise (typed after, cleared, replaced) or when the read fails or exceeds its bound, with one journal line saying the preview was left in place. `cancel` erases every tracked preview and makes no other herdr call; a session whose box read or erase fails stays tracked so a later cancel retries. A failed erase of a kept preview on `cancel` or before a delivery that follows it is journaled for that action with the next step, instead of the "the take continues" line a live take's failed preview call gets. When the final transcription fails the preview stays in the box, and the journal line and, with `[ui] toasts` on, the toast say it was kept and how to clear it (press cancel). A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
+With preview on, the display text is typed into the hold's pinned pane as it changes: each update is compared with the last display text that reached the pane by common grapheme prefix, and only the graphemes that differ are erased with a single `herdr pane send-keys <pane> ...` call carrying one `backspace` argument per erased grapheme cluster, and only the new suffix is typed with `herdr pane send-text <pane> <suffix>`; unchanged text sends nothing, and a last word the new text extends is erased and typed again whole. The text sent carries no carriage return, newline or tab, and no key other than `backspace` is ever sent. Before the final text is inserted or submitted, a live take's own preview is erased with one `send-keys` naming the graphemes of the last display text that reached the pane; a failed preview call during a live take is journaled once per take and the take goes on, and only calls that succeeded count toward the erase. Preview sessions are tracked per pane, so a preview kept after a failed take stays tracked across a take in another pane. Before a kept preview is erased or replaced — by `cancel`, by a dictate into that pane, or by a new hold in the same pane on its first display update (and before its final erase when it never updated the preview) — the daemon reads the pane's recent text with `herdr pane read <pane> --source recent --lines 80 --format text` (bounded at 5 seconds) and erases or replaces only the part of the sent preview the box still ends with: the whole tracked count when the box still ends with the sent text, only the matched prefix's graphemes when the person deleted the rest by hand, and nothing when the box changed otherwise (typed after, cleared, replaced) or when the read fails or exceeds its bound, with one journal line saying the preview was left in place. `cancel` erases every tracked preview and makes no other herdr call; a session whose box read or erase fails stays tracked so a later cancel retries. A failed erase of a kept preview on `cancel` or before a delivery that follows it is journaled for that action with the next step, instead of the "the take continues" line a live take's failed preview call gets. When the final transcription fails the preview stays in the box, and the journal line and, with `[ui] toasts` on, the toast say it was kept and how to clear it (press cancel). `cancel` during a toggle recording also erases that recording's own live preview, by the count of graphemes it sent, as delivery does. A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
 
 ### Preview
 
 While a key is held with `[preview] enabled`, the input box shows the live
-transcript, and the batch transcript replaces it when the key comes up. Only
+transcript, and the batch transcript replaces it when the key comes up. A toggle
+recording (section 5, "Tap to toggle") previews the same way until the press that
+ends it. Only
 `[stt] engine = "http"` offers a preview: the endpoint already configured for
 the take is polled with the uncommitted tail of the recording, and every other
 engine runs the take exactly as without the key. When preview is switched on
@@ -344,6 +346,37 @@ inside a hold on a loaded machine, is issue #56 and has not been made.
 
 A toggle action remains for long dictation, where holding a key for a minute is
 worse than pressing it twice.
+
+### Tap to toggle
+
+#### Context
+
+Each repeat of a held key reaches the daemon through a program herdr starts. On a loaded machine those programs queue up, and repeats keep arriving after the key came up. A tap produces no repeats. The `dictate` action is already a toggle, but it has no live preview.
+
+#### Problem
+
+The daemon sees requests, not key presses. A press held a moment too long arrives as several requests, and counting each one as a press would start and end recordings at random.
+
+#### Decision
+
+With `[ptt] toggle = true` the same `ptt` action works as a toggle: one press starts a recording with its live preview, the next press ends it, and the take runs through the same pipeline as a released hold. Requests less than `release_ms` apart are one press, and a request `release_ms` or more after the last one is a new press. The repeats of the ending press still belong to it after the take was delivered, so they start nothing.
+
+| What happens | Outcome |
+|---|---|
+| a new press while a recording runs, from any pane or with a context that cannot be read | the recording ends, and the text goes to the pane it began in |
+| a new press while the input device is still opening | the recording ends as soon as the device is open |
+| a new press while the last take is still in the pipeline | refused with a message that names the pane |
+| `dictate` while a toggle recording exists | refused with a message that says to press the key again |
+| `cancel` while a toggle recording runs or its device is opening | the recording is discarded, its preview is erased from the box, and nothing is transcribed or delivered |
+| a new press or `dictate` before a cancelled recording is gone, because a preview request, a herdr call or the opening device is still running | refused with a message that says the recording is still being cancelled |
+| `cancel` while the take is in the pipeline | refused, as for a hold |
+| the daemon stops while a toggle recording runs | the recording is kept and the journal names it, as for a hold |
+
+`min_hold_ms` does not apply: a toggle recording has no minimum length, and its preview shows from the first answer. Nothing but a press, `cancel` or the daemon's end stops a toggle recording. The watcher thread that ends a hold is the only one that ends a toggle recording too: a press and `cancel` only mark it and answer, so neither waits for a preview request or a herdr call.
+
+#### Why
+
+A tap does not depend on repeats arriving in time, so a loaded machine can neither cut the recording short nor stretch it. The action and its keybinding stay the same, so switching the mode is one configuration key. The price is that a second press within `release_ms` of the first is taken for a repeat and ignored, and that a forgotten recording runs until somebody ends it, as with `dictate`.
 
 ## 6. Indicators
 
@@ -512,6 +545,7 @@ prompt_chars = 600
 [ptt]
 release_ms = 1000
 min_hold_ms = 300
+toggle = false            # one press starts a recording, the next press ends it
 
 [ui]
 sidebar_token = true      # the token on the sidebar's agent row
@@ -548,6 +582,8 @@ the take for the machine. A hundred milliseconds is ten ticks a second, slower
 than the twelve-a-second keypress path the plugin already sustains. It is a
 floor rather than a refusal: an out-of-range value is not a reason to stop the
 daemon starting.
+
+`[ptt] toggle` defaults to `false`, which keeps hold-to-talk. Switched on, the key bound to `herdr-voice.ptt` starts a recording on one press and ends it on the next (section 5, "Tap to toggle"). `release_ms` then says how far apart two requests have to be to count as two presses, so it still has to be longer than the desktop's key-repeat delay, and `min_hold_ms` is not used.
 
 `[preview] enabled` defaults to `false`. Switched on, a held key polls the
 uncommitted tail of the recording through the `[stt] engine = "http"` endpoint
