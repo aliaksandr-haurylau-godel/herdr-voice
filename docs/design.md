@@ -163,6 +163,8 @@ Three interchangeable engines:
   rather than a confusing one later.
 - `http` — any Whisper-compatible endpoint, cloud or a local server.
 
+With `http`, a take longer than 28 seconds is cut at its pauses, and each piece is its own request with the same prompt. A Whisper server reads audio in windows of 30 seconds, cuts them blindly, and prompts each window with its own earlier text: it loses words at the cuts, and one stumble becomes a phrase repeated in place of what was said (`docs/evidence.md`, "Long takes split at pauses"). Each cut falls in the middle of the longest pause between 10 and 28 seconds after the last one, and the last piece is never under 5 seconds, because Whisper invents a phrase for a sliver of near-silence. A stretch with no pause of 200 ms is cut at its quietest moment, which can clip a word. A piece with less than 100 ms of sound in it is not sent, because Whisper answers silence with invented words. The answers are joined with a space, so a sentence that crosses a cut can gain a full stop or a capital there. When one piece fails, the whole take fails, because text with a hole in it looks complete.
+
 The model name and the spoken language are configuration, not code.
 
 ### Context
@@ -229,6 +231,7 @@ becomes a message and not a thread that never returns.
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
 | `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
+| the `http` transcription request | 30 seconds each, and 60 seconds for all the pieces of one take | The take is reported as failed, naming the address and the bound; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered unrewritten and the failure is told once |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn

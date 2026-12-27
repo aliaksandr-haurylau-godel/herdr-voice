@@ -3182,3 +3182,33 @@ The colour snippet in `docs/design.md`, section 6, now with `starts_with` rules 
 The same three points as the section above: how the marks look on screen to a person
 (the owner watched an earlier demonstration of the revision-1 forms, not these), real
 engines, and Linux and Windows.
+
+## Long takes split at pauses
+
+Run on 2026-12-27 on Linux against whisper.cpp 1.9.5's `whisper-server` on a Vulkan GPU: `ggml-large-v3-turbo-q8_0`, `--language en --no-timestamps`, the Silero voice detector on, a style prompt of about 90 tokens. The input was 50 real English takes of one person, up to 295 seconds long, 34 of them over 28 seconds. The recordings are private and are not in the repository. "Split" is `HttpEngine::transcribe` itself, called from a throwaway test.
+
+A loop is a phrase the server repeats in place of what was said. It was counted as four words in a row that come back within 40 words, then read by eye.
+
+| Setup | Takes with a loop |
+|---|---|
+| the whole take in one request | 4 of 50 (90, 276, 280 and 295 seconds long) |
+| the same, with `--beam-size 5` | 3 of the 4 above |
+| the same, with `--entropy-thold 2.8` | 4 of the 4 above |
+| the same, with `--carry-initial-prompt --max-context 90`, so that a window is prompted with little or none of the server's earlier text | 0 of 50 |
+| split at pauses | 0 of 50 |
+
+The whole-take answers came out the same on every repeat. In the 280-second take the loop had replaced about 70 words. With the two server flags the loops are gone, but words at the blind 30-second cuts are still lost; splitting brought back each one that was noticed.
+
+Whisper answers silence with words when nothing filters it. The same server without its voice detector, given audio with no speech in a request of its own:
+
+| Audio | Answer |
+|---|---|
+| 6 seconds of zeros | `you` |
+| 6 seconds of quiet noise | `So, let's go.` |
+| 6 and 14 seconds of room tone | `So, let's see.` |
+
+With the voice detector on, all of them answer nothing. The rule that leaves out a piece with less than 100 ms of sound changed none of the 50 transcripts.
+
+Time was measured on a machine busy with other work, so it only gives a range: all 50 takes needed 104 seconds in whole requests, and 116 and 79 seconds split.
+
+Not verified: a cloud endpoint, languages other than English, macOS and Windows.
