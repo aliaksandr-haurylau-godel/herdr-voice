@@ -12,6 +12,7 @@ pub mod command;
 pub mod fetch;
 pub mod http;
 pub mod model;
+mod split;
 
 use std::fmt;
 use std::path::{Path, PathBuf};

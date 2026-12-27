@@ -1,7 +1,7 @@
 //! Transcribing by posting a take to a Whisper-compatible endpoint.
 //!
-//! Mirrors `src/rewrite/http.rs`'s shape: a dedicated `ureq::Agent` per engine
-//! instance, pooling disabled, a fixed timeout. Two differences the wire
+//! Mirrors `src/rewrite/http.rs`'s shape: a dedicated `ureq::Agent` per
+//! request, pooling disabled, a fixed timeout. Two differences the wire
 //! contract requires: the request body is `multipart/form-data`, not JSON,
 //! and the error says which of four causes failed (`src/http_failure.rs`;
 //! `tasks/16/DESIGN_16.md`, section 1).
@@ -17,6 +17,10 @@ use crate::http_failure::{body_note, Cause};
 /// reason `src/rewrite/http.rs`'s own `TIMEOUT` exists.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The `command` engine's 60-second bound, shared by the pieces of one take
+/// (`docs/design.md`, "Bounds on outward calls").
+const TAKE_BUDGET: Duration = Duration::from_secs(60);
+
 /// The fixed boundary string for the request's `multipart/form-data` body.
 const BOUNDARY: &str = "----herdr-voice-boundary";
 
@@ -25,10 +29,11 @@ pub struct HttpEngine {
     token: String,
     model: String,
     language: String,
-    /// The bound the agent below was built with, kept so a timeout's message can
-    /// name it. `new` passes `TIMEOUT`; a test passes a shorter one.
+    /// The bound one request gets, kept so a timeout's message can name it.
+    /// `new` passes `TIMEOUT`; a test passes a shorter one.
     timeout: Duration,
-    agent: ureq::Agent,
+    /// The bound all the pieces of one split take share together.
+    budget: Duration,
 }
 
 impl HttpEngine {
@@ -43,21 +48,73 @@ impl HttpEngine {
         language: String,
         timeout: Duration,
     ) -> HttpEngine {
-        // A dedicated agent, not the crate's shared default one: with pooling
-        // disabled, this take's connection is never reused and never confused
-        // with a later one, the same reason `rewrite::http::HttpEngine` does
-        // this.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout)
-            .max_idle_connections_per_host(0)
-            .build();
         HttpEngine {
             url,
             token,
             model,
             language,
             timeout,
-            agent,
+            budget: TAKE_BUDGET,
+        }
+    }
+
+    /// Posts one WAV, header and all, to the endpoint and reads `text` out of
+    /// the answer. `bound` limits this request; on a timeout the message names
+    /// `timeout` unless the take's budget is what limited the request.
+    fn post(&self, wav: &[u8], bias: &str, bound: Duration) -> Result<String, EngineError> {
+        let body = build_body(wav, &self.model, &self.language, bias);
+
+        // A dedicated agent for this bound, pooling disabled, as rewrite::http
+        // does: ureq's 30-second connect timeout outranks `.timeout()`.
+        let agent = ureq::AgentBuilder::new()
+            .timeout(bound)
+            .timeout_connect(bound)
+            .max_idle_connections_per_host(0)
+            .build();
+        let mut request = agent.post(&self.url).set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+        );
+        if !self.token.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {}", self.token));
+        }
+
+        let response = request.send_bytes(&body).map_err(|e| {
+            let named = if bound == self.timeout {
+                self.timeout
+            } else {
+                self.budget
+            };
+            EngineError::Http(HttpError::Failed {
+                url: self.url.clone(),
+                cause: Cause::from_ureq(e, named),
+            })
+        })?;
+
+        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
+        let mut text = String::new();
+        response
+            .into_reader()
+            .read_to_string(&mut text)
+            .map_err(|e| {
+                EngineError::Http(HttpError::Unreadable {
+                    url: self.url.clone(),
+                    detail: e.to_string(),
+                })
+            })?;
+        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("{e}; {}", body_note(&text)),
+            })
+        })?;
+
+        match parsed.get("text").and_then(|t| t.as_str()) {
+            Some(transcript) => Ok(transcript.to_string()),
+            None => Err(EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("no text string in the response body; {}", body_note(&text)),
+            })),
         }
     }
 }
@@ -129,6 +186,25 @@ fn build_body(audio_bytes: &[u8], model: &str, language: &str, bias: &str) -> Ve
     body
 }
 
+/// A piece as a 16-bit mono WAV: `audio::wav::encode`'s header with the two
+/// length fields filled in, then the samples scaled back by 32768. `wav::read`
+/// divides by 32768 on the way in, so every sample returns unchanged; scaling
+/// by `wav::encode`'s 32767 would shift loud samples by one step.
+fn piece_wav(samples: &[f32], rate: u32) -> Vec<u8> {
+    let mut out = crate::audio::wav::encode(&[], rate);
+    let data_bytes = (samples.len() * 2) as u32;
+    out[4..8].copy_from_slice(&(36 + data_bytes).to_le_bytes());
+    out[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    out.reserve(data_bytes as usize);
+    for sample in samples {
+        let scaled = (sample.clamp(-1.0, 1.0) * 32_768.0)
+            .round()
+            .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+        out.extend_from_slice(&(scaled as i16).to_le_bytes());
+    }
+    out
+}
+
 impl Engine for HttpEngine {
     fn transcribe(&self, audio: &Path, bias: &str) -> Result<String, EngineError> {
         let audio_bytes = std::fs::read(audio).map_err(|e| {
@@ -137,49 +213,36 @@ impl Engine for HttpEngine {
                 detail: e.to_string(),
             })
         })?;
-
-        let body = build_body(&audio_bytes, &self.model, &self.language, bias);
-
-        let mut request = self.agent.post(&self.url).set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={BOUNDARY}"),
-        );
-        if !self.token.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {}", self.token));
+        let Ok((samples, rate)) = crate::audio::wav::read(audio) else {
+            return self.post(&audio_bytes, bias, self.timeout);
+        };
+        let pieces = super::split::pieces(&samples, rate);
+        if pieces.len() == 1 {
+            return self.post(&audio_bytes, bias, self.timeout);
         }
-
-        let response = request.send_bytes(&body).map_err(|e| {
-            EngineError::Http(HttpError::Failed {
-                url: self.url.clone(),
-                cause: Cause::from_ureq(e, self.timeout),
-            })
-        })?;
-
-        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
-        let mut text = String::new();
-        response
-            .into_reader()
-            .read_to_string(&mut text)
-            .map_err(|e| {
-                EngineError::Http(HttpError::Unreadable {
+        let started = std::time::Instant::now();
+        let mut answers = Vec::with_capacity(pieces.len());
+        for (range, posted) in pieces {
+            if !posted {
+                continue;
+            }
+            let left = self.budget.saturating_sub(started.elapsed());
+            let bound = self.timeout.min(left);
+            if bound.is_zero() {
+                return Err(EngineError::Http(HttpError::Failed {
                     url: self.url.clone(),
-                    detail: e.to_string(),
-                })
-            })?;
-        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("{e}; {}", body_note(&text)),
-            })
-        })?;
-
-        match parsed.get("text").and_then(|t| t.as_str()) {
-            Some(transcript) => Ok(transcript.to_string()),
-            None => Err(EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("no text string in the response body; {}", body_note(&text)),
-            })),
+                    cause: Cause::TimedOut { bound: self.budget },
+                }));
+            }
+            let wav = piece_wav(&samples[range], rate);
+            answers.push(self.post(&wav, bias, bound)?);
         }
+        Ok(answers
+            .iter()
+            .map(|answer| answer.trim())
+            .filter(|answer| !answer.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "))
     }
 }
 
@@ -187,7 +250,7 @@ impl Engine for HttpEngine {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     /// Accepts exactly one connection, reads the whole request (headers and,
     /// per `Content-Length`, the body), writes back a fixed HTTP response,
@@ -225,39 +288,94 @@ mod tests {
         let url = format!("http://{addr}/v1/audio/transcriptions");
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break buf.len();
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().to_string())
-                })
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let request = String::from_utf8_lossy(&buf).to_string();
+            let request = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
             request
+        });
+        (url, handle)
+    }
+
+    /// Reads one whole HTTP request off `stream`: headers and, per
+    /// `Content-Length`, the body.
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break buf.len();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_string())
+            })
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf
+    }
+
+    /// Accepts one connection per response, in order, records each whole
+    /// request, and answers it with that status line and JSON body. Gives up
+    /// on a request that does not come within two seconds, so a test that
+    /// expects more requests than the code makes fails rather than hangs.
+    fn respond_many(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        respond_many_after(Duration::ZERO, responses)
+    }
+
+    /// `respond_many`, waiting `delay` after reading each request before
+    /// answering it. A response the client stopped waiting for is dropped
+    /// instead of panicking the thread, so a timed-out client still joins.
+    fn respond_many_after(
+        delay: Duration,
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/v1/audio/transcriptions");
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status_line, response_body) in responses {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return requests,
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                requests.push(read_request(&mut stream));
+                std::thread::sleep(delay);
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                drop(stream.write_all(response.as_bytes()));
+                drop(stream.flush());
+            }
+            requests
         });
         (url, handle)
     }
@@ -306,6 +424,74 @@ mod tests {
         path.push(format!("stt-http-test-{tag}-{}.wav", std::process::id()));
         std::fs::write(&path, b"RIFF....WAVEfmt ").expect("write fixture wav");
         path
+    }
+
+    const RATE: u32 = 16_000;
+    const SECOND: usize = 16_000;
+
+    /// One sample of the take's 400 Hz tone: 8 whole cycles in each 20 ms
+    /// frame, so every frame of an undisturbed tone has the same level.
+    fn tone_sample(index: usize, amplitude: f32) -> f32 {
+        // 400 Hz at 16 kHz repeats every 40 samples exactly; reducing the
+        // index first keeps every frame bit-identical instead of drifting
+        // with f32 rounding far from zero.
+        amplitude * (2.0 * std::f32::consts::PI * (index % 40) as f32 / 40.0).sin()
+    }
+
+    /// A 16 kHz take of `seconds` seconds: a 400 Hz tone scaled to
+    /// `amplitude`, silent over each `(from_ms, to_ms)` pause. Every boundary
+    /// is a multiple of 20 ms, so each frame is pure tone or pure silence.
+    fn tone_with_pauses(seconds: usize, amplitude: f32, pauses: &[(usize, usize)]) -> Vec<f32> {
+        let mut samples: Vec<f32> = (0..seconds * SECOND)
+            .map(|index| tone_sample(index, amplitude))
+            .collect();
+        for &(from_ms, to_ms) in pauses {
+            for sample in &mut samples[from_ms * 16..to_ms * 16] {
+                *sample = 0.0;
+            }
+        }
+        samples
+    }
+
+    /// Writes a 16 kHz take and returns its path.
+    fn write_take(tag: &str, samples: &[f32]) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("stt-http-test-{tag}-{}.wav", std::process::id()));
+        crate::audio::wav::write(&path, samples, RATE).expect("write take");
+        path
+    }
+
+    /// The bytes of the `file` part of one request the listener read.
+    fn file_part(request: &[u8]) -> Vec<u8> {
+        let marker =
+            b"name=\"file\"; filename=\"take.wav\"\r\nContent-Type: application/octet-stream\r\n\r\n";
+        let start = find_subslice(request, marker).expect("a file part") + marker.len();
+        let end_marker = format!("\r\n--{BOUNDARY}");
+        let end = find_subslice(&request[start..], end_marker.as_bytes())
+            .expect("the file part ends at the boundary");
+        request[start..start + end].to_vec()
+    }
+
+    /// The value of one non-file part in a request the listener read.
+    fn field_value(request: &[u8], name: &str) -> Option<String> {
+        let marker = format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+        let start = find_subslice(request, marker.as_bytes())? + marker.len();
+        let end = find_subslice(&request[start..], format!("\r\n--{BOUNDARY}").as_bytes())?;
+        String::from_utf8(request[start..start + end].to_vec()).ok()
+    }
+
+    /// The samples of one WAV piece off a request, read the way the server
+    /// reads them.
+    fn piece_samples(tag: &str, index: usize, wav: &[u8]) -> Vec<f32> {
+        let path = std::env::temp_dir().join(format!(
+            "stt-http-test-{tag}-piece-{index}-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, wav).expect("write piece");
+        let (samples, rate) = crate::audio::wav::read(&path).expect("a readable piece");
+        std::fs::remove_file(&path).expect("remove piece");
+        assert_eq!(rate, RATE, "a piece keeps the take's rate");
+        samples
     }
 
     #[test]
@@ -892,5 +1078,426 @@ mod tests {
         let message = error.to_string();
         assert!(!message.ends_with("could not read: "), "got {message}");
         handle.join().expect("server thread");
+    }
+
+    /// Check 1: a 70 s take with clear pauses makes at least 3 requests, each
+    /// piece at most 28 s, the joined pieces hold the file's samples, and the
+    /// answers are joined in order with one space. The pauses are 100 ms
+    /// multiples, so every 20 ms frame is pure tone or pure silence; the
+    /// longest pause in each search range is 12.0-13.0 s, 34.0-35.0 s and
+    /// 52.0-53.0 s, so the cuts fall at 12.5 s, 34.5 s and 52.5 s.
+    #[test]
+    fn a_long_take_is_cut_at_its_longest_pauses_and_joined_whole() {
+        let pauses = [
+            (4_000, 4_500),
+            (12_000, 13_000),
+            (17_000, 17_400),
+            (21_000, 21_600),
+            (26_000, 26_300),
+            (34_000, 35_000),
+            (39_000, 39_400),
+            (44_000, 44_500),
+            (52_000, 53_000),
+            (57_000, 57_400),
+            (63_000, 63_800),
+            (67_500, 68_000),
+        ];
+        let samples = tone_with_pauses(70, 0.5, &pauses);
+        let path = write_take("a_long_take_is_cut", &samples);
+        let (url, handle) = respond_many(vec![
+            ("200 OK", r#"{"text":" first "}"#),
+            ("200 OK", r#"{"text":""}"#),
+            ("200 OK", r#"{"text":"middle"}"#),
+            ("200 OK", r#"{"text":"last"}"#),
+        ]);
+        let engine = HttpEngine::new(
+            url,
+            String::new(),
+            "whisper-1".to_string(),
+            "en".to_string(),
+        );
+        let text = engine.transcribe(&path, "recent terms").expect("text");
+        assert_eq!(text, "first middle last");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 4, "one request per piece");
+        let mut joined = Vec::new();
+        let mut lengths = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            assert_eq!(
+                field_value(request, "model").as_deref(),
+                Some("whisper-1"),
+                "piece {index} carries the model"
+            );
+            assert_eq!(
+                field_value(request, "language").as_deref(),
+                Some("en"),
+                "piece {index} carries the language"
+            );
+            assert_eq!(
+                field_value(request, "prompt").as_deref(),
+                Some("recent terms"),
+                "piece {index} carries the bias"
+            );
+            let piece = piece_samples("a_long_take_is_cut", index, &file_part(request));
+            lengths.push(piece.len());
+            joined.extend(piece);
+        }
+        assert_eq!(lengths, vec![200_000, 352_000, 288_000, 280_000]);
+        for len in lengths {
+            assert!(len <= 28 * SECOND, "a piece is over 28 s: {len} samples");
+            assert!(len >= 5 * SECOND, "a piece is under 5 s: {len} samples");
+        }
+        let (original, _) = crate::audio::wav::read(&path).expect("the take reads back");
+        assert_eq!(joined.len(), original.len());
+        assert!(
+            joined == original,
+            "the pieces do not hold the take's samples"
+        );
+    }
+
+    /// Check 2: a take of exactly 28 s makes one request whose `file` part is
+    /// byte-identical to the file. A loud tone makes a re-encode through `f32`
+    /// and back visible in the bytes.
+    #[test]
+    fn a_take_of_exactly_twenty_eight_seconds_posts_the_files_own_bytes() {
+        let samples = tone_with_pauses(28, 0.9, &[]);
+        let path = write_take("a_take_of_exactly_twenty_eight_seconds", &samples);
+        let file_bytes = std::fs::read(&path).expect("read take");
+        let (url, handle) = respond_many(vec![("200 OK", r#"{"text":"whole take"}"#)]);
+        let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string());
+        let text = engine.transcribe(&path, "").expect("text");
+        assert_eq!(text, "whole take");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 1);
+        assert!(
+            file_part(&requests[0]) == file_bytes,
+            "a take of 28 s or less is posted as the file's own bytes"
+        );
+    }
+
+    /// Check 3: a 29 s take makes two requests and neither piece is under
+    /// 5 s. The longest pause between 10 s and 24 s (5 s before the end) is
+    /// 14.0-14.6 s, whose middle is 14.3 s.
+    #[test]
+    fn a_twenty_nine_second_take_is_cut_in_two_with_neither_piece_under_five_seconds() {
+        let pauses = [
+            (3_000, 4_000),
+            (11_000, 11_500),
+            (14_000, 14_600),
+            (18_000, 18_400),
+            (21_000, 21_500),
+            (23_000, 23_400),
+            (26_000, 27_000),
+        ];
+        let samples = tone_with_pauses(29, 0.5, &pauses);
+        let path = write_take("a_twenty_nine_second_take", &samples);
+        let (url, handle) = respond_many(vec![
+            ("200 OK", r#"{"text":"one"}"#),
+            ("200 OK", r#"{"text":"two"}"#),
+        ]);
+        let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string());
+        let text = engine.transcribe(&path, "").expect("text");
+        assert_eq!(text, "one two");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 2);
+        let mut lengths = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let piece = piece_samples("a_twenty_nine_second_take", index, &file_part(request));
+            lengths.push(piece.len());
+        }
+        assert_eq!(lengths, vec![228_800, 235_200]);
+        for len in lengths {
+            assert!(len >= 5 * SECOND, "a piece is under 5 s: {len} samples");
+            assert!(len <= 28 * SECOND, "a piece is over 28 s: {len} samples");
+        }
+    }
+
+    /// Check 4: a 70 s take with no pause at all (a steady tone, every frame
+    /// at the same level) is still cut into pieces of at most 28 s and
+    /// transcribed. The quietest-300-ms fallback then takes the first spot of
+    /// the range, 10 s after the previous cut.
+    #[test]
+    fn a_steady_tone_with_no_pause_is_still_cut_and_transcribed() {
+        let samples = tone_with_pauses(70, 0.5, &[]);
+        let path = write_take("a_steady_tone", &samples);
+        let (url, handle) = respond_many(vec![
+            ("200 OK", r#"{"text":"a"}"#),
+            ("200 OK", r#"{"text":"b"}"#),
+            ("200 OK", r#"{"text":"c"}"#),
+            ("200 OK", r#"{"text":"d"}"#),
+            ("200 OK", r#"{"text":"e"}"#),
+            ("200 OK", r#"{"text":"f"}"#),
+        ]);
+        let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string());
+        let text = engine.transcribe(&path, "").expect("text");
+        assert_eq!(text, "a b c d e f");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 6);
+        let mut lengths = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let piece = piece_samples("a_steady_tone", index, &file_part(request));
+            lengths.push(piece.len());
+        }
+        assert_eq!(
+            lengths,
+            vec![160_000, 160_000, 160_000, 160_000, 160_000, 320_000]
+        );
+        for len in lengths {
+            assert!(len <= 28 * SECOND, "a piece is over 28 s: {len} samples");
+        }
+    }
+
+    /// Check 5: the second of three requests answering HTTP 500 gives that
+    /// error and no text; the take stops at the failed piece.
+    #[test]
+    fn a_failed_middle_piece_fails_the_whole_take_and_yields_no_text() {
+        let samples = tone_with_pauses(70, 0.5, &[]);
+        let path = write_take("a_failed_middle_piece", &samples);
+        let (url, handle) = respond_many(vec![
+            ("200 OK", r#"{"text":"first piece text"}"#),
+            ("500 Internal Server Error", r#"{"error":"model crashed"}"#),
+        ]);
+        let engine = HttpEngine::new(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+        );
+        let error = engine.transcribe(&path, "").expect_err("must fail");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::Answered { status: 500, .. },
+                    ..
+                })
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("model crashed"), "got {message}");
+        assert!(message.contains(&url), "got {message}");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 2, "the take stops at the failed piece");
+    }
+
+    /// When no pause reaches 200 ms, the cut goes at the quietest 300 ms in
+    /// the range. Two 160 ms dips sit in the first range: a deep one at
+    /// 20.0-20.16 s and a shallower one at 15.0-15.16 s. Neither is a 200 ms
+    /// pause, and the deep one wins the quietest window: every centre whose
+    /// 300 ms window holds the whole deep dip ties, so the cut falls in
+    /// 20.0-20.14 s, not at the shallow one.
+    #[test]
+    fn with_no_qualifying_pause_the_cut_goes_at_the_quietest_three_hundred_milliseconds() {
+        let mut samples = tone_with_pauses(70, 0.5, &[]);
+        for (from_ms, to_ms, amplitude) in [(15_000, 15_160, 0.2), (20_000, 20_160, 0.05)] {
+            for (sample, index) in samples[from_ms * 16..to_ms * 16]
+                .iter_mut()
+                .zip(from_ms * 16..)
+            {
+                *sample = tone_sample(index, amplitude);
+            }
+        }
+        let path = write_take("a_quietest_cut", &samples);
+        let (url, handle) = respond_many(vec![
+            ("200 OK", r#"{"text":"a"}"#),
+            ("200 OK", r#"{"text":"b"}"#),
+            ("200 OK", r#"{"text":"c"}"#),
+            ("200 OK", r#"{"text":"d"}"#),
+            ("200 OK", r#"{"text":"e"}"#),
+        ]);
+        let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string());
+        let text = engine.transcribe(&path, "").expect("text");
+        assert_eq!(text, "a b c d e");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 5);
+        let mut lengths = Vec::new();
+        for (index, request) in requests.iter().enumerate() {
+            let piece = piece_samples("a_quietest_cut", index, &file_part(request));
+            lengths.push(piece.len());
+        }
+        assert!(
+            (320_000..=322_240).contains(&lengths[0]),
+            "the first cut must land in the deep dip: {lengths:?}"
+        );
+        assert_eq!(lengths[1..4], [160_000, 160_000, 160_000]);
+        assert_eq!(lengths.iter().sum::<usize>(), 70 * SECOND);
+    }
+
+    /// An engine handed short bounds so a budget test never waits out the
+    /// shipped 30 and 60 seconds.
+    fn engine_with_bounds(url: String, timeout: Duration, budget: Duration) -> HttpEngine {
+        HttpEngine {
+            url,
+            token: String::new(),
+            model: String::new(),
+            language: "auto".to_string(),
+            timeout,
+            budget,
+        }
+    }
+
+    /// A 33 s take: tone for 27 s, then 6 s of silence, cut into 0-27.5 s and
+    /// 27.5-33 s. Each `(from_ms, to_ms)` burst puts tone back into the
+    /// silent piece.
+    fn take_ending_in_silence(tag: &str, bursts: &[(usize, usize)]) -> std::path::PathBuf {
+        let mut samples = tone_with_pauses(33, 0.5, &[(27_000, 33_000)]);
+        for &(from_ms, to_ms) in bursts {
+            for (sample, index) in samples[from_ms * 16..to_ms * 16]
+                .iter_mut()
+                .zip(from_ms * 16..)
+            {
+                *sample = tone_sample(index, 0.5);
+            }
+        }
+        write_take(tag, &samples)
+    }
+
+    /// The shipped engine's budget for all the pieces of one split take is
+    /// the `command` engine's 60 seconds, the term the `dictate` path's 105
+    /// second sum rests on; a timeout against it uses the existing wording.
+    #[test]
+    fn the_shipped_engine_holds_the_sixty_second_take_budget() {
+        let engine = HttpEngine::new(
+            "http://h/v1".to_string(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+        );
+        assert_eq!(TAKE_BUDGET, Duration::from_secs(60));
+        assert_eq!(engine.budget, TAKE_BUDGET);
+        let message = Cause::TimedOut {
+            bound: engine.budget,
+        }
+        .describe("http://h/v1");
+        assert!(message.contains("within 60 seconds"), "got {message}");
+    }
+
+    /// The pieces of one take share one budget: the first answer takes most
+    /// of it, the second is bounded by what is left and times out before its
+    /// slow server answers; the error names the whole budget, not the
+    /// per-request bound or the leftover.
+    #[test]
+    fn a_take_whose_pieces_outlast_its_budget_fails_naming_the_budget() {
+        let samples = tone_with_pauses(70, 0.5, &[]);
+        let path = write_take("a_take_whose_pieces_outlast_its_budget", &samples);
+        let timeout = Duration::from_secs(2);
+        let budget = Duration::from_millis(600);
+        let (url, handle) = respond_many_after(
+            Duration::from_millis(400),
+            vec![("200 OK", r#"{"text":"a"}"#), ("200 OK", r#"{"text":"b"}"#)],
+        );
+        let engine = engine_with_bounds(url.clone(), timeout, budget);
+        let error = engine.transcribe(&path, "").expect_err("must fail");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound },
+                    ..
+                }) if *bound == budget
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 600 milliseconds"),
+            "got {message}"
+        );
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 2, "the second piece's request was read");
+    }
+
+    /// With no budget left, no piece is posted at all and the take fails
+    /// with the timeout naming the budget; the closed port would answer any
+    /// request with a refusal instead.
+    #[test]
+    fn a_spent_budget_posts_nothing() {
+        let samples = tone_with_pauses(70, 0.5, &[]);
+        let path = write_take("a_spent_budget_posts_nothing", &samples);
+        let (url, handle) = respond_many(vec![]);
+        handle.join().expect("server thread");
+        let budget = Duration::ZERO;
+        let engine = engine_with_bounds(url.clone(), Duration::from_secs(2), budget);
+        let error = engine.transcribe(&path, "").expect_err("must fail");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound },
+                    ..
+                }) if *bound == budget
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 0 seconds"),
+            "got {message}"
+        );
+    }
+
+    /// A take posted whole keeps its own bound, not the take budget: with a
+    /// short request bound and a longer budget, the timeout names the
+    /// request's bound.
+    #[test]
+    fn a_whole_take_keeps_its_own_bound() {
+        let samples = tone_with_pauses(28, 0.5, &[]);
+        let path = write_take("a_whole_take_keeps_its_own_bound", &samples);
+        let (url, handle) = never_answers();
+        let engine = engine_with_bounds(
+            url.clone(),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        );
+        let error = engine.transcribe(&path, "").expect_err("must fail");
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 200 milliseconds"),
+            "got {message}"
+        );
+        assert!(message.contains("wait and try again"), "got {message}");
+        handle.join().expect("server thread");
+    }
+
+    /// A piece of a split take is posted only with at least 100 ms of frames
+    /// at or above the take's quiet threshold, counted together: a silence
+    /// piece is not posted and adds no text, a key click alone is not sound,
+    /// sound in scattered clicks does add up, and one short word is posted.
+    #[test]
+    fn a_piece_with_too_little_sound_is_not_posted() {
+        for (index, (name, bursts, expected)) in [
+            ("silence", &[][..], 1),
+            ("click", &[(29_000, 29_040)][..], 1),
+            (
+                "scattered clicks",
+                &[(28_400, 28_440), (29_000, 29_040), (30_000, 30_040)][..],
+                2,
+            ),
+            ("short word", &[(29_000, 29_100)][..], 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let tag = format!("a_piece_with_too_little_sound_{index}");
+            let path = take_ending_in_silence(&tag, bursts);
+            let (url, handle) = respond_many(vec![("200 OK", r#"{"text":"one"}"#); expected]);
+            let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string());
+            let text = engine.transcribe(&path, "").expect("text");
+            let requests = handle.join().expect("server thread");
+            assert_eq!(
+                requests.len(),
+                expected,
+                "{name}: every posted piece is one request"
+            );
+            assert_eq!(
+                text,
+                vec!["one"; expected].join(" "),
+                "{name}: answers joined in order"
+            );
+        }
     }
 }
