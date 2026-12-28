@@ -70,6 +70,7 @@ impl Poller {
             on_failure,
             commit: Commit::default(),
             window_start_ms: 0,
+            last_answer_edge_ms: 0,
             reported: false,
             bound: PREVIEW_TIMEOUT,
         };
@@ -148,8 +149,11 @@ struct Runner {
     on_failure: Box<dyn Fn(String) + Send>,
     commit: Commit,
     /// Start of the uncommitted window in the take's audio timeline: zero
-    /// until a commit, then the edge at that commit minus the overlap.
+    /// until a commit, then the end of the audio the committed words came
+    /// from, as far as an answer without times tells it, minus the overlap.
     window_start_ms: u64,
+    /// The end of the audio the last answer was given for.
+    last_answer_edge_ms: u64,
     reported: bool,
     /// The bound the next preview request gets: [`PREVIEW_TIMEOUT`] until one
     /// request of the take times out, then [`MAX_PREVIEW_TIMEOUT`].
@@ -162,14 +166,21 @@ impl Runner {
             return;
         }
         let edge_ms = self.snapshot.recorded_ms();
-        let window_len = edge_ms.saturating_sub(self.window_start_ms);
+        // One request carries at most `tail_ms + overlap_ms` of audio back
+        // from the live edge. A longer window loses its front, so the words
+        // the last answer left open are committed first, and the window then
+        // begins `overlap_ms` before the end of the audio they came from.
+        let cap = self.options.tail_ms.saturating_add(self.options.overlap_ms);
+        let mut window_len = edge_ms.saturating_sub(self.window_start_ms);
+        if window_len > cap && self.commit.commit_open() {
+            self.window_start_ms = self
+                .last_answer_edge_ms
+                .saturating_sub(self.options.overlap_ms);
+            window_len = edge_ms.saturating_sub(self.window_start_ms);
+        }
         if window_len < MIN_WINDOW_MS {
             return;
         }
-        // One request carries at most `tail_ms + overlap_ms` of audio back
-        // from the live edge: the window from `overlap_ms` before the last
-        // commit, capped once the uncommitted audio outgrows `tail_ms`.
-        let cap = self.options.tail_ms.saturating_add(self.options.overlap_ms);
         let start_ms = if window_len > cap {
             edge_ms.saturating_sub(cap)
         } else {
@@ -206,8 +217,15 @@ impl Runner {
             Ok(text) => {
                 let update = self.commit.observe(&text);
                 if update.committed {
-                    self.window_start_ms = edge_ms.saturating_sub(self.options.overlap_ms);
+                    // Words behind the committed ones are still open: their
+                    // audio has to be sent again.
+                    let open_ms = self.commit.open_part_of(edge_ms.saturating_sub(start_ms));
+                    self.window_start_ms = edge_ms
+                        .saturating_sub(self.options.overlap_ms)
+                        .saturating_sub(open_ms)
+                        .max(start_ms);
                 }
+                self.last_answer_edge_ms = edge_ms;
                 (self.on_display)(update.display);
             }
             Err(why) => {
@@ -1143,6 +1161,377 @@ mod tests {
         let reported = failures.lock().unwrap().clone();
         assert_eq!(reported.len(), 1, "one line per take: {reported:?}");
         assert!(reported[0].contains("within 2 seconds"), "{reported:?}");
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    #[test]
+    fn an_ellipsis_answer_commits_nothing_while_the_window_fits_and_keeps_the_words_when_it_overflows(
+    ) {
+        let sink = sink();
+        let (engine, calls) =
+            ScriptedSamples::new(&[Ok("And..."), Ok("And..."), Ok("And..."), Ok("And...")]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+
+        // Two answers ending in an ellipsis, with a short window: no sentence
+        // end, no commit, and the next prompt stays empty.
+        sink.push(Event::Samples(tone(2.0)));
+        clock.advance(100);
+        wait_calls(&calls, 1);
+        park(&clock, 2);
+        clock.advance(100);
+        wait_calls(&calls, 2);
+        park(&clock, 3);
+        assert_eq!(calls.lock().unwrap()[1].prompt, "");
+        assert_eq!(
+            wait_texts(&displays, 2),
+            vec!["And".to_string(), "And".to_string()]
+        );
+
+        // The audio outgrows what one request carries (tail_ms + overlap_ms):
+        // the open words of the last answer are committed first and the
+        // window restarts overlap_ms before the audio that answer covered.
+        sink.push(Event::Samples(tone(10.0)));
+        clock.advance(100);
+        let seen = wait_calls(&calls, 3);
+        park(&clock, 4);
+        assert_eq!(seen[2].prompt, "And");
+        assert_eq!(seen[2].samples, 11_000 * 16);
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    #[test]
+    fn a_window_that_would_cut_audio_at_its_front_commits_the_open_words_first() {
+        let sink = sink();
+        let (engine, calls) = ScriptedSamples::new(&[Ok("alpha beta"), Ok("alpha beta")]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            Options {
+                poll_ms: 3_000,
+                tail_ms: 10_000,
+                overlap_ms: 1_000,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+
+        // 9 s is under the 11 s cap: the answer stays open.
+        sink.push(Event::Samples(tone(9.0)));
+        clock.advance(3_000);
+        wait_calls(&calls, 1);
+        park(&clock, 2);
+        assert_eq!(wait_texts(&displays, 1), vec!["alpha beta".to_string()]);
+
+        // 12 s is past the cap: the open words commit and the request starts
+        // at the overlap before the 9 s the first answer was given for.
+        sink.push(Event::Samples(tone(3.0)));
+        clock.advance(3_000);
+        let seen = wait_calls(&calls, 2);
+        park(&clock, 3);
+        assert_eq!(seen[1].prompt, "alpha beta");
+        assert_eq!(
+            seen[1].samples,
+            4_000 * 16,
+            "the window restarts 1 s before the 9 s edge and reaches 12 s"
+        );
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    #[test]
+    fn two_failed_requests_keep_nine_seconds_of_open_speech() {
+        let sink = sink();
+        let (engine, calls) = ScriptedSamples::new(&[
+            Ok("one two three"),
+            Err("network down"),
+            Err("network down"),
+            Ok("three four five"),
+        ]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(9.0)));
+        clock.advance(100);
+        wait_calls(&calls, 1);
+        park(&clock, 2);
+        sink.push(Event::Samples(tone(0.5)));
+        clock.advance(100);
+        wait_calls(&calls, 2);
+        park(&clock, 3);
+        sink.push(Event::Samples(tone(0.5)));
+        clock.advance(100);
+        wait_calls(&calls, 3);
+        park(&clock, 4);
+        assert_eq!(calls.lock().unwrap()[2].prompt, "", "nothing commits yet");
+        assert_eq!(
+            wait_texts(&displays, 1),
+            vec!["one two three".to_string()],
+            "the failed requests keep the display"
+        );
+
+        // The window outgrows what one request carries: the nine seconds of
+        // open words commit first, and the request starts at the overlap
+        // before the audio the last answer was given for.
+        sink.push(Event::Samples(tone(1.5)));
+        clock.advance(100);
+        let seen = wait_calls(&calls, 4);
+        park(&clock, 5);
+        assert_eq!(seen[3].prompt, "one two three");
+        assert_eq!(seen[3].samples, 3_500 * 16);
+        let shown = wait_texts(&displays, 2);
+        assert_eq!(shown[1], "one two three four five");
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    /// Answers in order, with the second request taking three seconds of
+    /// clock while it is in flight.
+    struct LateAnswer {
+        clock: Arc<TestClock>,
+        calls: Arc<Mutex<Vec<PreviewCall>>>,
+        answers: Vec<&'static str>,
+    }
+
+    impl SamplesEngine for LateAnswer {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: Duration,
+        ) -> Result<String, crate::stt::EngineError> {
+            let count = if let Ok(mut listed) = self.calls.lock() {
+                listed.push(PreviewCall {
+                    samples: wav.len().saturating_sub(44) / 2,
+                    prompt: bias.to_string(),
+                    bound,
+                });
+                listed.len()
+            } else {
+                1
+            };
+            if count == 2 {
+                self.clock.advance(3_000);
+            }
+            Ok(self
+                .answers
+                .get(count.saturating_sub(1))
+                .copied()
+                .unwrap_or("")
+                .to_string())
+        }
+    }
+
+    #[test]
+    fn a_late_answer_three_seconds_over_keeps_nine_seconds_of_open_speech() {
+        let sink = sink();
+        let clock = Arc::new(TestClock::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let engine = Arc::new(LateAnswer {
+            clock: Arc::clone(&clock),
+            calls: Arc::clone(&calls),
+            answers: vec!["one two three", "one two three", "three four five"],
+        });
+        let (displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            engine,
+            Options {
+                poll_ms: 750,
+                tail_ms: 10_000,
+                overlap_ms: 1_000,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(9.0)));
+        clock.advance(750);
+        wait_calls(&calls, 1);
+        park(&clock, 2);
+        sink.push(Event::Samples(tone(0.75)));
+        clock.advance(750);
+        wait_calls(&calls, 2);
+        park(&clock, 3);
+        // The second answer advanced the clock 3 s; push past the cap and
+        // advance to the next tick.
+        sink.push(Event::Samples(tone(1.5)));
+        clock.advance(750);
+        let seen = wait_calls(&calls, 3);
+        park(&clock, 4);
+        assert_eq!(seen[2].prompt, "one two three");
+        assert_eq!(seen[2].samples, 2_500 * 16);
+        let shown = wait_texts(&displays, 3);
+        assert_eq!(shown[2], "one two three four five");
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    /// One block of encoded speech: 50 ms of a constant sample value that
+    /// names a word.
+    const BLOCK_MS: u64 = 50;
+    /// Thirty seconds of speech at one word per block.
+    const WORDS: u32 = 600;
+
+    /// A samples engine that answers from the audio it was sent: each 50 ms
+    /// block names a word, and the answer lists every word of the blocks the
+    /// request carries, with ellipses after some of them. Every so-manyeth word
+    /// ends a sentence, when `sentence` says so.
+    struct RangeSamples {
+        calls: Arc<Mutex<Vec<PreviewCall>>>,
+        sentence: Option<u32>,
+    }
+
+    impl SamplesEngine for RangeSamples {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: Duration,
+        ) -> Result<String, crate::stt::EngineError> {
+            let samples: Vec<i16> = wav
+                .get(44..)
+                .unwrap_or(&[])
+                .chunks_exact(2)
+                .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect();
+            if let Ok(mut listed) = self.calls.lock() {
+                listed.push(PreviewCall {
+                    samples: samples.len(),
+                    prompt: bias.to_string(),
+                    bound,
+                });
+            }
+            let per_block = 16 * BLOCK_MS as usize;
+            let mut answer = String::new();
+            for (index, block) in samples.chunks_exact(per_block).enumerate() {
+                let sample = block[per_block / 2];
+                let number = (f32::from(sample) / f32::from(i16::MAX) * 1_000.0).round() as u32;
+                if number == 0 {
+                    continue;
+                }
+                answer.push_str(&format!("w{number}"));
+                if self.sentence.is_some_and(|words| number % words == 10) {
+                    answer.push('.');
+                } else if index % 5 == 4 {
+                    answer.push_str("...");
+                } else if index % 7 == 6 {
+                    answer.push('\u{2026}');
+                }
+                answer.push(' ');
+            }
+            Ok(answer.trim_end().to_string())
+        }
+    }
+
+    #[test]
+    fn thirty_seconds_of_speech_with_ellipses_and_no_sentence_end_keeps_every_word() {
+        thirty_seconds_keep_every_word(None);
+    }
+
+    /// At the commit of a sentence thirty-five words, 1.75 seconds, are open
+    /// behind it, more than the overlap reaches back.
+    #[test]
+    fn words_open_behind_a_committed_sentence_stay() {
+        thirty_seconds_keep_every_word(Some(40));
+    }
+
+    fn thirty_seconds_keep_every_word(sentence: Option<u32>) {
+        let sink = sink();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let engine = Arc::new(RangeSamples {
+            calls: Arc::clone(&calls),
+            sentence,
+        });
+        let clock = Arc::new(TestClock::default());
+        let (displays, _failures, on_display, on_failure) = callbacks();
+        // Recorded at the rate a request carries: resampling every window of
+        // these thirty seconds would take most of the test's time.
+        let snapshot = Snapshot::new(
+            sink.clone(),
+            Format {
+                rate: 16_000,
+                channels: 1,
+            },
+        );
+        let mut poller = Poller::start(
+            snapshot,
+            engine,
+            Options {
+                poll_ms: 750,
+                tail_ms: 10_000,
+                overlap_ms: 1_000,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        let per_block = 16_000 * BLOCK_MS as usize / 1_000;
+        let mut speech = Vec::with_capacity(per_block * WORDS as usize);
+        for number in 1..=WORDS {
+            speech.extend(std::iter::repeat_n(number as f32 / 1_000.0, per_block));
+        }
+        let per_tick = 16_000 * 750 / 1_000;
+        let ticks = speech.len() / per_tick;
+        park(&clock, 1);
+        for tick in 1..=ticks {
+            let from = (tick - 1) * per_tick;
+            sink.push(Event::Samples(speech[from..from + per_tick].to_vec()));
+            clock.advance(750);
+            if tick >= 2 {
+                wait_calls(&calls, tick - 1);
+                wait_texts(&displays, tick - 1);
+            }
+            park(&clock, tick as u64 + 1);
+        }
+
+        let shown_displays = displays.lock().unwrap().clone();
+        let shown_calls = calls.lock().unwrap().clone();
+        let last = shown_displays.last().cloned().unwrap_or_default();
+        let shown: Vec<u32> = last
+            .split_whitespace()
+            .map(|word| {
+                word.trim_end_matches('.')
+                    .strip_prefix('w')
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0)
+            })
+            .collect();
+        let all: Vec<u32> = (1..=WORDS).collect();
+        assert!(
+            shown == all,
+            "every word stays in the last display: {} of {}",
+            shown.len(),
+            all.len()
+        );
+        for text in shown_displays
+            .iter()
+            .chain(shown_calls.iter().map(|call| &call.prompt))
+        {
+            assert!(
+                !text.contains("...") && !text.contains('\u{2026}'),
+                "no ellipsis in {text:?}"
+            );
+        }
         poller.stop().expect("the poller ends cleanly");
     }
 }

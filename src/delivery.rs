@@ -1,10 +1,16 @@
 //! Putting a take's text into a pane, or telling somebody it could not go
 //! there. Mirrors the shape src/stt.rs uses for the transcriber.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use unicode_segmentation::UnicodeSegmentation;
+
+use crate::bias::pane::{read_screen, BOUND as READ_BOUND};
+
+pub(crate) mod input_box;
+
+use input_box::{bare, composed, last_chars, Around, InputBox};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryError {
@@ -52,8 +58,6 @@ pub trait Deliverer: Send + Sync {
     fn insert(&self, pane: &str, text: &str) -> Result<(), DeliveryError>;
     fn submit(&self, pane: &str, text: &str) -> Result<(), DeliveryError>;
     fn notify(&self, title: &str, body: &str) -> Result<(), DeliveryError>;
-    /// `herdr pane send-keys`, one key name per element of `keys`.
-    fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), DeliveryError>;
 }
 
 /// `[delivery] submit` and `[ui] toasts`, resolved once at daemon start.
@@ -65,12 +69,13 @@ pub struct Settings {
 
 /// `submit` is `Settings.submit`; `agent` is `Take.agent` — neither is
 /// looked up again here.
-pub fn deliver(
+pub(crate) fn deliver(
     deliverer: &dyn Deliverer,
     submit: bool,
     agent: Option<&str>,
     pane: &str,
     text: &str,
+    typing: &Typing<'_>,
 ) -> Result<(), DeliveryError> {
     // How herdr encodes "no agent" was never established: it may omit the
     // field or send an empty string. An empty agent is treated the same as
@@ -79,25 +84,269 @@ pub fn deliver(
     if submit && agent.is_some() {
         deliverer.submit(pane, text)
     } else {
-        deliverer.insert(pane, text)
+        let long = text.chars().count() > PIECES_OVER_CHARS;
+        if long {
+            type_in_pieces(deliverer, pane, text, typing)
+        } else {
+            deliverer.insert(pane, text)
+        }
     }
 }
 
-/// Keeps one pane's input box equal to the last display text the live preview
-/// sent there: only the graphemes that changed are erased and only the new
-/// suffix is typed.
+/// Types `body` into `pane` in pieces, each once the box shows the one before
+/// it, because an agent folds a long text that arrives at once. A pane
+/// without a box, and what is left behind a piece that does not show, get one
+/// call.
+fn type_in_pieces(
+    deliverer: &dyn Deliverer,
+    pane: &str,
+    body: &str,
+    typing: &Typing<'_>,
+) -> Result<(), DeliveryError> {
+    if (typing.read_box)().is_none() {
+        return deliverer.insert(pane, body);
+    }
+    let mut rest = body;
+    while !rest.is_empty() {
+        let (piece, behind) = split_graphemes(rest, CALL_GRAPHEMES);
+        send_patiently(deliverer, pane, piece, &typing.timing)?;
+        rest = behind;
+        if !rest.is_empty() && !typed_shows(&body[..body.len() - rest.len()], typing) {
+            return send_patiently(deliverer, pane, rest, &typing.timing);
+        }
+    }
+    Ok(())
+}
+
+/// Waits until the box shows `typed`, everything sent so far.
+fn typed_shows(typed: &str, typing: &Typing<'_>) -> bool {
+    let wait = typing.timing;
+    let shows = |shown: InputBox| shown.shows(typed, typing.behind).then_some(());
+    watch(typing.read_box, wait.show_poll, wait.show_max, shows).is_ok()
+}
+
+/// Why a watched box did not get where it should.
+enum Unseen {
+    NoBox,
+    TooLate,
+}
+
+/// Reads the box every `poll` until `judge` has an answer, at most for `limit`.
+fn watch<T>(
+    read: impl Fn() -> Option<InputBox>,
+    poll: Duration,
+    limit: Duration,
+    mut judge: impl FnMut(InputBox) -> Option<T>,
+) -> Result<T, Unseen> {
+    let began = Instant::now();
+    while let Some(shown) = read() {
+        if let Some(answer) = judge(shown) {
+            return Ok(answer);
+        }
+        if began.elapsed() >= limit {
+            return Err(Unseen::TooLate);
+        }
+        std::thread::sleep(poll);
+    }
+    Err(Unseen::NoBox)
+}
+
+/// `text` cut behind its first `count` graphemes.
+fn split_graphemes(text: &str, count: usize) -> (&str, &str) {
+    let at = text
+        .grapheme_indices(true)
+        .nth(count)
+        .map_or(text.len(), |(at, _)| at);
+    text.split_at(at)
+}
+
+/// One `insert`, tried again while the pane's full queue refuses it whole. Any
+/// other failure is final, because herdr may have taken the text.
+fn send_patiently(
+    deliverer: &dyn Deliverer,
+    pane: &str,
+    text: &str,
+    timing: &Timing,
+) -> Result<(), DeliveryError> {
+    let began = Instant::now();
+    loop {
+        match deliverer.insert(pane, text) {
+            Err(DeliveryError::Rejected(code))
+                if code == "pane_send_failed" && began.elapsed() < timing.grace =>
+            {
+                std::thread::sleep(timing.retry);
+            }
+            outcome => return outcome,
+        }
+    }
+}
+
+/// An inserted text over this many characters goes into a box in pieces.
+const PIECES_OVER_CHARS: usize = 700;
+
+/// Most graphemes of one piece, and most backspaces of one call: herdr takes a
+/// call whole or refuses it whole.
+const CALL_GRAPHEMES: usize = 256;
+
+/// Removes one grapheme from an input box.
+const BACKSPACE: &str = "\u{7f}";
+
+/// How `deliver` watches the box a long text goes into.
+pub(crate) struct Typing<'a> {
+    /// The box as it stands now, `None` when the pane shows none.
+    pub(crate) read_box: &'a dyn Fn() -> Option<InputBox>,
+    /// What stands behind the cursor, as far as it is known.
+    pub(crate) behind: &'a str,
+    pub(crate) timing: Timing,
+}
+
+/// The waits around an input box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Timing {
+    /// Between two tries of a call the pane's full queue refused.
+    pub(crate) retry: Duration,
+    /// How long such a call is tried again.
+    pub(crate) grace: Duration,
+    /// Between two reads before an update of the live preview and in the check
+    /// behind an erase.
+    pub(crate) look_poll: Duration,
+    /// How long an update waits for its box.
+    pub(crate) update_max: Duration,
+    /// Between two reads while a marker or a piece has to show or a marker has
+    /// to go.
+    pub(crate) show_poll: Duration,
+    /// How long a piece may take to show, and a marker to go.
+    pub(crate) show_max: Duration,
+    /// How long a marker may take to show.
+    pub(crate) marker_max: Duration,
+    /// How long the check goes on before a final text.
+    pub(crate) check_max: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            retry: Duration::from_millis(100),
+            grace: Duration::from_secs(5),
+            look_poll: Duration::from_millis(100),
+            update_max: Duration::from_secs(1),
+            show_poll: Duration::from_millis(50),
+            show_max: Duration::from_secs(5),
+            marker_max: Duration::from_secs(30),
+            check_max: Duration::from_secs(60),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Timing {
+    /// The same rules in milliseconds.
+    pub(crate) fn fast() -> Self {
+        Self {
+            retry: Duration::from_millis(2),
+            grace: Duration::from_millis(30),
+            look_poll: Duration::from_millis(2),
+            update_max: Duration::from_millis(30),
+            show_poll: Duration::from_millis(1),
+            show_max: Duration::from_millis(100),
+            marker_max: Duration::from_millis(100),
+            check_max: Duration::from_millis(100),
+        }
+    }
+}
+
+/// Reads the input box of `pane`; the error is why there is none to read.
+pub(crate) fn read_box(pane: &str, binary: &str) -> Result<InputBox, String> {
+    let raw = read_screen(pane, binary, READ_BOUND).map_err(|why| {
+        format!(
+            "reading the input box failed ({})",
+            why.to_string().replace('\n', " ")
+        )
+    })?;
+    InputBox::find(&raw).ok_or_else(|| "the pane shows no input box".to_string())
+}
+
+/// The live preview's hand on one pane, for as long as the daemon runs: it
+/// knows what the preview put into the box and takes exactly that out again.
 pub(crate) struct PreviewDeliverer {
     pane: String,
     sender: Arc<dyn Deliverer>,
-    sent: Mutex<String>,
+    /// The herdr that reads the pane.
+    binary: String,
+    timing: Timing,
+    typed: Mutex<Typed>,
+}
+
+/// What stands in the box because of the preview.
+#[derive(Debug, Default)]
+struct Typed {
+    /// The preview, and what an erase found and put behind it: whitespace and
+    /// markers.
+    text: String,
+    /// So many graphemes at the end of `text` may be missing in the box,
+    /// because herdr did not answer the call that typed or erased them.
+    unsure: usize,
+    /// The last change that erased something and went no further. Spaces the box
+    /// did not show then went in place of as many letters.
+    last: Option<Rewrite>,
+    /// Every marker that may stand in the box.
+    markers: String,
+    /// `None` until a marker has shown what stands around the cursor.
+    around: Option<Around>,
+}
+
+/// A change that took `removed` graphemes off `before` and typed `suffix`.
+#[derive(Debug)]
+struct Rewrite {
+    before: String,
+    removed: usize,
+    suffix: String,
+}
+
+/// So many spaces at the box's end an update allows for.
+const UNSEEN_SPACES: usize = 8;
+
+impl Typed {
+    /// The preview without what stands behind it.
+    fn preview(&self) -> &str {
+        self.strip(&self.text)
+    }
+
+    fn strip<'a>(&self, text: &'a str) -> &'a str {
+        text.trim_end_matches(|c: char| c.is_whitespace() || self.markers.contains(c))
+    }
+
+    /// Every text the preview may stand in the box as, the likeliest first.
+    fn candidates(&self) -> Vec<String> {
+        let mut texts = vec![self.text.clone()];
+        texts.extend(self.last.iter().flat_map(|last| {
+            (1..=UNSEEN_SPACES).map(|spaces| {
+                let stood = last.before.clone() + &" ".repeat(spaces);
+                without_last(&stood, last.removed).to_string() + &last.suffix
+            })
+        }));
+        let sure = texts
+            .iter()
+            .filter(|_| self.unsure > 0)
+            .map(|text| without_last(text, self.unsure));
+        let all = texts.iter().map(String::as_str).chain(sure);
+        all.map(|text| self.strip(text).to_string()).collect()
+    }
 }
 
 impl PreviewDeliverer {
-    pub(crate) fn new(pane: impl Into<String>, sender: Arc<dyn Deliverer>) -> Self {
+    pub(crate) fn new(
+        pane: impl Into<String>,
+        sender: Arc<dyn Deliverer>,
+        binary: impl Into<String>,
+        timing: Timing,
+    ) -> Self {
         Self {
             pane: pane.into(),
             sender,
-            sent: Mutex::new(String::new()),
+            binary: binary.into(),
+            timing,
+            typed: Mutex::default(),
         }
     }
 
@@ -106,149 +355,434 @@ impl PreviewDeliverer {
         &self.pane
     }
 
-    /// Graphemes the preview sent that have not been erased.
-    pub(crate) fn sent_graphemes(&self) -> usize {
-        let sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        sent.graphemes(true).count()
+    fn read(&self) -> Option<InputBox> {
+        read_box(&self.pane, &self.binary).ok()
     }
 
-    /// Makes the box show `text`. Unchanged text sends nothing; changed text
-    /// first erases the graphemes that differ with `backspace` keys, then
-    /// types the suffix when non-empty. State moves only past the calls that
-    /// succeeded, so the tracked text stays equal to what reached the box.
-    pub(crate) fn show(&self, text: &str) -> Result<(), DeliveryError> {
-        let text = crate::preview::sanitize::sanitize(text);
-        let mut sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *sent == text {
-            return Ok(());
+    /// Takes the pane for one operation, from its look at the box to the last
+    /// call that follows from it. Whoever else wants the pane waits.
+    pub(crate) fn hold(&self) -> HeldPane<'_> {
+        HeldPane {
+            at: self,
+            typed: self
+                .typed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            behind: String::new(),
         }
-        let common = common_prefix_end(&sent, &text);
-        let removed = sent[common..].graphemes(true).count();
-        if removed > 0 {
-            let keys = vec!["backspace"; removed];
-            self.sender.send_keys(&self.pane, &keys)?;
-            sent.replace_range(common.., "");
-        }
-        if common < text.len() {
-            self.sender.insert(&self.pane, &text[common..])?;
-        }
-        *sent = text;
-        Ok(())
-    }
-
-    /// What the box's recent text `box_text` still holds of the tracked
-    /// preview.
-    pub(crate) fn kept_match(&self, box_text: &str) -> KeptMatch {
-        let sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        matched_kept_prefix(&sent, box_text)
-    }
-
-    /// Erases what `matched` says the box still holds of the preview and
-    /// forgets the preview; state moves only past a call that succeeded.
-    pub(crate) fn erase_matched(&self, matched: KeptMatch) -> Result<(), DeliveryError> {
-        let mut sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = match matched {
-            KeptMatch::Whole => sent.graphemes(true).count(),
-            KeptMatch::Prefix(count) => count.min(sent.graphemes(true).count()),
-            KeptMatch::Changed => 0,
-        };
-        self.erase_and_clear(&mut sent, count)
-    }
-
-    /// Keeps only the first `graphemes` of the tracked text, after reading
-    /// the box back and finding that much of the sent preview still there.
-    pub(crate) fn retain_prefix(&self, graphemes: usize) {
-        let mut sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *sent = sent.graphemes(true).take(graphemes).collect();
-    }
-
-    /// Erases every grapheme the preview sent, if any, and forgets them.
-    pub(crate) fn erase_all(&self) -> Result<(), DeliveryError> {
-        let mut sent = self
-            .sent
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let count = sent.graphemes(true).count();
-        self.erase_and_clear(&mut sent, count)
-    }
-
-    fn erase_and_clear(&self, sent: &mut String, count: usize) -> Result<(), DeliveryError> {
-        if count == 0 {
-            sent.clear();
-            return Ok(());
-        }
-        let keys = vec!["backspace"; count];
-        self.sender.send_keys(&self.pane, &keys)?;
-        sent.clear();
-        Ok(())
     }
 }
 
-/// How much of the sent preview the box's recent text still ends with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum KeptMatch {
-    /// The box ends with the whole sent preview.
-    Whole,
-    /// The box ends with this many graphemes from the start of the sent
-    /// preview: what the person left after deleting the rest by hand.
-    Prefix(usize),
-    /// The box no longer ends with any part of the sent preview.
+/// How an erase ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Erased {
+    /// Nothing of the preview is left.
+    Clear,
+    /// The person changed the preview: it was left alone.
     Changed,
+    /// There is no box to look at, for this reason, and nothing was sent.
+    NoBox(String),
+    /// Some of it may be left, for this reason; it stays tracked.
+    Failed(String),
 }
 
-/// What the box's recent text holds of `sent`: the whole text, a non-empty
-/// prefix of it at the box's end, or neither.
-///
-/// A kept preview sits at the end of the box's text. Text typed after it, a
-/// cleared or replaced box, or a longer word whose end merely matches a prefix
-/// of the preview leaves nothing of the preview at the tail, so nothing may
-/// be erased there.
-fn matched_kept_prefix(sent: &str, box_text: &str) -> KeptMatch {
-    if sent.is_empty() {
-        return KeptMatch::Changed;
+/// A pane's preview while one operation has the pane to itself.
+pub(crate) struct HeldPane<'a> {
+    at: &'a PreviewDeliverer,
+    typed: MutexGuard<'a, Typed>,
+    /// What the last erase found behind the cursor.
+    pub(crate) behind: String,
+}
+
+impl HeldPane<'_> {
+    /// Whether the preview has text in the box.
+    pub(crate) fn has_text(&self) -> bool {
+        !self.typed.text.is_empty()
     }
-    if box_text.ends_with(sent) {
-        return KeptMatch::Whole;
+
+    /// Leaves whatever stands in the box to the person.
+    pub(crate) fn forget(&mut self) {
+        *self.typed = Typed::default();
     }
-    if box_text.contains(sent) {
-        return KeptMatch::Changed;
-    }
-    let starts: Vec<usize> = sent
-        .grapheme_indices(true)
-        .map(|(at, _)| at)
-        .filter(|&at| at > 0)
-        .collect();
-    for start in starts.iter().rev().copied() {
-        let prefix = &sent[..start];
-        if !box_text.ends_with(prefix) {
-            continue;
+
+    /// Makes the box show `text`: only the graphemes that differ are erased and
+    /// only the new ones typed. `Ok(false)`: the box is not what the preview
+    /// left there, and nothing was sent.
+    pub(crate) fn update(&mut self, text: &str) -> Result<bool, String> {
+        let mut text = crate::preview::sanitize::sanitize(text);
+        // Only a look with a marker tells what an unanswered call did.
+        if self.typed.text == text || self.typed.unsure > 0 {
+            return Ok(true);
         }
-        let box_start = box_text.len() - prefix.len();
-        let glued_to_word = box_text[..box_start]
+        if self.typed.preview().is_empty() && self.typed.around.is_none() {
+            if let Some(shown) = self.at.read() {
+                return self.begin(&shown, composed(&text));
+            }
+        }
+        if self.typed.around.is_some() {
+            // The box gives letters back composed, and that is compared.
+            text = composed(&text);
+        }
+        if !self.in_step() {
+            return Ok(false);
+        }
+        let before = self.typed.text.clone();
+        let common = common_prefix_end(&before, &text);
+        let removed = before[common..].graphemes(true).count();
+        self.backspace(removed).map_err(|why| why.to_string())?;
+        let suffix = text[common..].to_string();
+        self.typed.last = (removed > 0).then(|| Rewrite {
+            before,
+            removed,
+            suffix: suffix.clone(),
+        });
+        self.type_text(&suffix, text)?;
+        Ok(true)
+    }
+
+    /// Types the first characters of a preview. A marker shows what stands
+    /// around the cursor, and goes with the call that types them.
+    fn begin(&mut self, shown: &InputBox, text: String) -> Result<bool, String> {
+        let Some(look) = self.look(shown)? else {
+            // The person is typing right now: the next update looks again.
+            self.forget();
+            return Ok(true);
+        };
+        let markers = self.markers_at_the_end(&look.front.text);
+        self.typed.around = Some(Around::of(&look.front.text, markers, &look.after));
+        let taken_off = BACKSPACE.repeat(markers.chars().count() + 1);
+        self.type_text(&(taken_off + &text), text)?;
+        Ok(true)
+    }
+
+    /// Sends `keys`, behind which the box shows `text` as the preview.
+    fn type_text(&mut self, keys: &str, text: String) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let sent = self.at.sender.insert(&self.at.pane, keys);
+        if let Err(DeliveryError::TimedOut { .. }) = &sent {
+            self.typed.unsure = keys
+                .graphemes(true)
+                .count()
+                .min(text.graphemes(true).count());
+        }
+        if matches!(sent, Ok(()) | Err(DeliveryError::TimedOut { .. })) {
+            self.typed.text = text;
+        }
+        sent.map_err(|why| why.to_string())
+    }
+
+    /// Waits until the box shows what the preview left there, and tracks it with
+    /// the whitespace it stands there with. A pane without a box from the first
+    /// read on counts as in step.
+    fn in_step(&mut self) -> bool {
+        if self.typed.text.is_empty() {
+            return true;
+        }
+        let at = self.at;
+        let wait = at.timing;
+        let mut differed = false;
+        let seen = watch(
+            || at.read(),
+            wait.look_poll,
+            wait.update_max,
+            |shown| {
+                let found = self.in_place(&shown);
+                differed |= found.is_none();
+                found
+            },
+        );
+        match seen {
+            Ok(found) => {
+                self.typed.markers.retain(|marker| found.contains(marker));
+                self.typed.text = found;
+                self.typed.last = None;
+                true
+            }
+            Err(Unseen::NoBox) => !differed,
+            Err(Unseen::TooLate) => false,
+        }
+    }
+
+    fn in_place(&mut self, shown: &InputBox) -> Option<String> {
+        let tail = self.typed.text[self.typed.preview().len()..].to_string();
+        let mut candidates = self.typed.candidates();
+        candidates[0].push_str(&tail);
+        let Some(around) = &self.typed.around else {
+            // The pane showed no box when the preview began.
+            let found = candidates
+                .iter()
+                .find_map(|preview| shown.whole(&Around::default(), preview, ""))?;
+            self.typed.around = Some(Around::of(&shown.text, &found, ""));
+            return Some(found);
+        };
+        candidates
+            .iter()
+            .find_map(|preview| shown.in_place(around, preview))
+    }
+
+    /// Erases the preview when it stands whole in front of the cursor, or, of a
+    /// running take (`live`), a beginning of it, and nothing otherwise. Ahead of
+    /// a final text (`checked`) the box has to lose it first.
+    pub(crate) fn erase(&mut self, live: bool, checked: bool) -> Erased {
+        let shown = match read_box(&self.at.pane, &self.at.binary) {
+            Ok(shown) => shown,
+            Err(why) => return Erased::NoBox(why),
+        };
+        let look = match self.look(&shown) {
+            Ok(Some(look)) => look,
+            Ok(None) => {
+                self.forget();
+                return Erased::Changed;
+            }
+            Err(why) => return Erased::Failed(why),
+        };
+        let around = self.typed.around.take().unwrap_or_default();
+        let found = self.find(&look, &around, live);
+        let ended = match &found {
+            Some(_) => Erased::Clear,
+            None if look.front.scrolled => Erased::Changed,
+            None if look
+                .front
+                .holds_some_of(&around, &look.after, self.typed.preview()) =>
+            {
+                Erased::Changed
+            }
+            None => Erased::Clear,
+        };
+        let erased = found
+            .as_deref()
+            .map(|found| self.typed.strip(found).to_string());
+        let ours = found.unwrap_or_else(|| self.markers_at_the_end(&look.front.text).to_string());
+        let mut now = Around::of(&look.front.text, &ours, &look.after);
+        if look.front.scrolled && bare(&around.ahead).ends_with(&bare(&now.ahead)) {
+            // An earlier look saw more of it.
+            now.ahead = around.ahead;
+        }
+        self.typed.around = Some(now);
+        self.behind = look.after;
+        (self.typed.unsure, self.typed.last) = (0, None);
+        self.typed.text = format!("{ours}{}", look.marker);
+        let all = (self.typed.text.clone(), self.typed.markers.clone());
+        let count = all.0.graphemes(true).count();
+        if let Err(why) = self.backspace(count) {
+            self.typed.last = Some(Rewrite {
+                removed: count - self.typed.text.graphemes(true).count(),
+                before: all.0,
+                suffix: String::new(),
+            });
+            return Erased::Failed(why.to_string());
+        }
+        let gone = match erased.filter(|erased| checked && !erased.is_empty()) {
+            Some(erased) => self.check(&erased, look.marker),
+            None => self.loses(look.marker, checked),
+        };
+        if let Err((why, all_there)) = gone {
+            if all_there {
+                let (text, markers) = all;
+                self.typed.text = text + &self.typed.text;
+                self.typed.markers = markers + &self.typed.markers;
+            }
+            return Erased::Failed(why);
+        }
+        ended
+    }
+
+    /// Whether `marker` leaves the box: one that ignores its backspaces keeps it.
+    /// The error comes with whether everything still stands there.
+    fn loses(&self, marker: char, checked: bool) -> Result<(), (String, bool)> {
+        let wait = self.at.timing;
+        let limit = if checked {
+            wait.check_max
+        } else {
+            wait.show_max
+        };
+        let gone = |shown: InputBox| (!shown.text.contains(marker)).then_some(());
+        match watch(|| self.at.read(), wait.show_poll, limit, gone) {
+            Err(Unseen::TooLate) => Err((NOT_ERASED.to_string(), true)),
+            Ok(()) | Err(Unseen::NoBox) => Ok(()),
+        }
+    }
+
+    /// The preview as it stands in front of the cursor.
+    fn find(&self, look: &Look, around: &Around, live: bool) -> Option<String> {
+        let front = &look.front;
+        let markers = self.typed.markers.as_str();
+        let mut candidates = self.typed.candidates();
+        // One that fills all the room behind the text ahead comes first.
+        let room = bare(self.typed.strip(&front.text));
+        let ahead = bare(&around.ahead);
+        candidates.sort_by_key(|preview| room != ahead.clone() + &bare(preview));
+        candidates
+            .iter()
+            .find_map(|preview| front.whole(around, preview, markers))
+            .or_else(|| {
+                // With more behind the marker the cursor stands inside it.
+                let ends_here = bare(&look.after) == bare(&around.behind);
+                let mut previews = candidates.iter().filter(|_| live && ends_here);
+                previews.find_map(|preview| front.shortened(around, preview, markers))
+            })
+    }
+
+    /// Whether the box lost `erased` and the `marker` behind it. A second marker
+    /// behind the backspaces shows that all of them are worked off. It is typed
+    /// only once the box looks empty of the preview, because everything the
+    /// person types behind it keeps it from being taken off again. The error
+    /// comes with whether everything still stands there.
+    fn check(&mut self, erased: &str, marker: char) -> Result<(), (String, bool)> {
+        let wait = self.at.timing;
+        let around = self.typed.around.clone().unwrap_or_default();
+        let markers = marker.to_string();
+        let left = |shown: &InputBox| {
+            shown.text.contains(marker) || shown.still_holds(&around, erased, &markers)
+        };
+        let mut last = None;
+        let seen = watch(
+            || self.at.read(),
+            wait.show_poll,
+            wait.check_max,
+            |shown| {
+                let front = shown.without_end(&around.behind);
+                let gone = !left(&front);
+                last = Some(shown);
+                gone.then_some(())
+            },
+        );
+        let late = matches!(seen, Err(Unseen::TooLate));
+        let (Some(shown), Ok(()) | Err(Unseen::TooLate)) = (last, seen) else {
+            // The pane shows no box any more.
+            return Ok(());
+        };
+        let Some(look) = self.look(&shown).map_err(|why| (why, late))? else {
+            // The person typed behind the marker in this moment.
+            self.typed.text.clear();
+            return Ok(());
+        };
+        if left(&look.front) {
+            return Err((NOT_ERASED.to_string(), true));
+        }
+        self.backspace(1).map_err(|why| (why.to_string(), false))
+    }
+
+    /// The markers `text` ends with.
+    fn markers_at_the_end<'b>(&self, text: &'b str) -> &'b str {
+        let own = text.trim_end_matches(|c: char| self.typed.markers.contains(c));
+        &text[own.len()..]
+    }
+
+    /// Types a marker into the box `before` and waits until it shows. `None`:
+    /// the person typed behind it, so it stays where it is.
+    fn look(&mut self, before: &InputBox) -> Result<Option<Look>, String> {
+        let taken = |c: &char| before.text.contains(*c) || self.typed.text.contains(*c);
+        let marker = "·•¤§¶†‡"
             .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        if glued_to_word {
-            continue;
+            .chain('①'..='⓿')
+            .find(|c| !taken(c))
+            .ok_or(NOT_ERASED)?;
+        self.type_marker(marker).map_err(|why| why.to_string())?;
+        let wait = self.at.timing;
+        let split = |shown: InputBox| shown.split(marker);
+        let (front, after) = watch(|| self.at.read(), wait.show_poll, wait.marker_max, split)
+            .map_err(|_| NOT_ERASED)?;
+        // With nothing typed behind it, the marker stands in front of what is
+        // known to stand there, or between texts that stood side by side.
+        let markers = self.typed.markers.as_str();
+        let own = |text: &str| bare(text).replace(|c| markers.contains(c), "");
+        let (stood, after_it) = (own(&before.text), own(&after));
+        let undisturbed = match &self.typed.around {
+            Some(around) if after_it == own(&around.behind) => true,
+            // Text ahead may still have been on its way.
+            None if stood.ends_with(&after_it) => true,
+            _ => stood.contains(&(own(&front.text[last_chars(&front.text, 24)..]) + &after_it)),
+        };
+        if !undisturbed {
+            return Ok(None);
         }
-        return KeptMatch::Prefix(prefix.graphemes(true).count());
+        Ok(Some(Look {
+            front,
+            after,
+            marker,
+        }))
     }
-    KeptMatch::Changed
+
+    /// Erases the preview by the count of what was typed, in a pane without a
+    /// box to look at.
+    pub(crate) fn erase_counted(&mut self) -> Result<(), DeliveryError> {
+        self.typed.text = without_last(&self.typed.text, self.typed.unsure).to_string();
+        self.typed.unsure = 0;
+        self.backspace(self.typed.text.graphemes(true).count())
+    }
+
+    fn type_marker(&mut self, marker: char) -> Result<(), DeliveryError> {
+        let sent = send_patiently(
+            &*self.at.sender,
+            &self.at.pane,
+            marker.encode_utf8(&mut [0; 4]),
+            &self.at.timing,
+        );
+        if matches!(sent, Ok(()) | Err(DeliveryError::TimedOut { .. })) {
+            if sent.is_err() || self.typed.unsure > 0 {
+                self.typed.unsure += 1;
+            }
+            self.typed.text.push(marker);
+            if let Some(last) = &mut self.typed.last {
+                last.suffix.push(marker);
+            }
+            self.typed.markers.push(marker);
+        }
+        sent
+    }
+
+    /// Sends `count` backspaces and takes what every accepted call erased off
+    /// the tracked text.
+    fn backspace(&mut self, count: usize) -> Result<(), DeliveryError> {
+        let mut left = count;
+        while left > 0 {
+            let batch = left.min(CALL_GRAPHEMES);
+            let keys = BACKSPACE.repeat(batch);
+            match send_patiently(&*self.at.sender, &self.at.pane, &keys, &self.at.timing) {
+                Ok(()) => {
+                    self.typed.text = without_last(&self.typed.text, batch).to_string();
+                    self.typed.unsure = self.typed.unsure.saturating_sub(batch);
+                    left -= batch;
+                }
+                Err(why) => {
+                    if matches!(why, DeliveryError::TimedOut { .. }) {
+                        self.typed.unsure = self.typed.unsure.max(batch);
+                    }
+                    return Err(why);
+                }
+            }
+        }
+        if self.typed.text.is_empty() {
+            self.typed.markers.clear();
+        }
+        Ok(())
+    }
+}
+
+/// What a marker showed.
+struct Look {
+    /// The box up to the marker.
+    front: InputBox,
+    /// What stands behind it.
+    after: String,
+    marker: char,
+}
+
+/// Why a preview is still in the box, where herdr gave no reason of its own.
+pub(crate) const NOT_ERASED: &str = "the live preview could not be erased";
+
+/// `text` without its last `count` graphemes.
+fn without_last(text: &str, count: usize) -> &str {
+    let at = text
+        .grapheme_indices(true)
+        .rev()
+        .take(count)
+        .last()
+        .map_or(text.len(), |(at, _)| at);
+    &text[..at]
 }
 
 /// Byte length of the common prefix of `old` and `new` that the preview keeps.
@@ -333,7 +867,6 @@ pub mod tests_support {
         Insert(String, String),
         Submit(String, String),
         Notify(String, String),
-        SendKeys(String, Vec<String>),
     }
 
     /// Records every call, in order, and returns one fixed result for every
@@ -395,13 +928,6 @@ pub mod tests_support {
                 .unwrap()
                 .push(Call::Notify(title.to_string(), body.to_string()));
             self.notify_result.clone()
-        }
-        fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), DeliveryError> {
-            self.calls.lock().unwrap().push(Call::SendKeys(
-                pane.to_string(),
-                keys.iter().copied().map(str::to_string).collect(),
-            ));
-            self.result.clone()
         }
     }
 
@@ -641,13 +1167,6 @@ pub(crate) fn notify_args<'a>(title: &'a str, body: &'a str) -> Vec<&'a str> {
     vec!["notification", "show", title, "--body", body]
 }
 
-/// The argument list for `herdr pane send-keys`.
-fn send_keys_args<'a>(pane: &'a str, keys: &'a [&'a str]) -> Vec<&'a str> {
-    let mut args = vec!["pane", "send-keys", pane];
-    args.extend_from_slice(keys);
-    args
-}
-
 impl Deliverer for HerdrDeliverer {
     fn insert(&self, pane: &str, text: &str) -> Result<(), DeliveryError> {
         self.run(&insert_args(pane, text))
@@ -658,15 +1177,28 @@ impl Deliverer for HerdrDeliverer {
     fn notify(&self, title: &str, body: &str) -> Result<(), DeliveryError> {
         self.run(&notify_args(title, body))
     }
-    fn send_keys(&self, pane: &str, keys: &[&str]) -> Result<(), DeliveryError> {
-        self.run(&send_keys_args(pane, keys))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::tests_support::{Call, FakeDeliverer};
     use super::*;
+
+    /// `deliver` of a text short enough for one call, which reads no box.
+    fn deliver_now(
+        deliverer: &dyn Deliverer,
+        submit: bool,
+        agent: Option<&str>,
+        pane: &str,
+        text: &str,
+    ) -> Result<(), DeliveryError> {
+        let typing = Typing {
+            read_box: &|| panic!("a short text reads no box"),
+            behind: "",
+            timing: Timing::fast(),
+        };
+        deliver(deliverer, submit, agent, pane, text, &typing)
+    }
 
     #[test]
     fn a_structured_rejection_yields_its_code() {
@@ -715,24 +1247,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn send_keys_args_call_herdr_pane_send_keys_with_one_key_per_argument() {
-        assert_eq!(
-            send_keys_args("w1:p2", &["backspace", "backspace", "backspace"]),
-            vec![
-                "pane",
-                "send-keys",
-                "w1:p2",
-                "backspace",
-                "backspace",
-                "backspace"
-            ]
-        );
+    #[cfg(unix)]
+    fn preview_for(recorder: &tests_support::RecordingHerdr) -> PreviewDeliverer {
+        PreviewDeliverer::new(
+            "w1:p2",
+            Arc::new(recorder.deliverer()),
+            "/no/herdr/to/read/the/box/with",
+            Timing::fast(),
+        )
     }
 
     #[cfg(unix)]
-    fn preview_for(recorder: &tests_support::RecordingHerdr) -> PreviewDeliverer {
-        PreviewDeliverer::new("w1:p2", Arc::new(recorder.deliverer()))
+    fn tracked(preview: &PreviewDeliverer) -> usize {
+        preview.hold().typed.text.graphemes(true).count()
     }
 
     #[cfg(unix)]
@@ -740,9 +1267,15 @@ mod tests {
     fn a_growing_preview_sends_only_the_suffix_and_nothing_when_unchanged() {
         let recorder = tests_support::RecordingHerdr::new("preview-grow");
         let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("first show");
-        preview.show("spawn worker tasks in").expect("grow");
-        preview.show("spawn worker tasks in").expect("unchanged");
+        preview.hold().update("spawn worker").expect("first show");
+        preview
+            .hold()
+            .update("spawn worker tasks in")
+            .expect("grow");
+        preview
+            .hold()
+            .update("spawn worker tasks in")
+            .expect("unchanged");
         assert_eq!(
             recorder.calls(),
             vec![
@@ -757,40 +1290,29 @@ mod tests {
     fn a_grown_last_word_is_erased_and_typed_whole() {
         let recorder = tests_support::RecordingHerdr::new("preview-word");
         let preview = preview_for(&recorder);
-        preview.show("spawn worker tas").expect("partial");
-        preview.show("spawn worker tasks in").expect("grown");
+        preview.hold().update("spawn worker tas").expect("partial");
+        preview
+            .hold()
+            .update("spawn worker tasks in")
+            .expect("grown");
         assert_eq!(
             recorder.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "spawn worker tas"],
-                vec![
-                    "pane",
-                    "send-keys",
-                    "w1:p2",
-                    "backspace",
-                    "backspace",
-                    "backspace"
-                ],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}\u{7f}\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "tasks in"],
             ]
         );
 
         let single = tests_support::RecordingHerdr::new("preview-single-word");
         let preview = preview_for(&single);
-        preview.show("hel").expect("partial");
-        preview.show("hello").expect("grown");
+        preview.hold().update("hel").expect("partial");
+        preview.hold().update("hello").expect("grown");
         assert_eq!(
             single.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "hel"],
-                vec![
-                    "pane",
-                    "send-keys",
-                    "w1:p2",
-                    "backspace",
-                    "backspace",
-                    "backspace"
-                ],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}\u{7f}\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "hello"],
             ]
         );
@@ -801,11 +1323,11 @@ mod tests {
     fn erasing_with_nothing_sent_makes_no_herdr_call() {
         let recorder = tests_support::RecordingHerdr::new("preview-empty-erase");
         let preview = preview_for(&recorder);
-        preview.erase_all().expect("nothing to erase");
-        preview.show("").expect("nothing to show");
-        preview.erase_all().expect("nothing to erase");
+        preview.hold().erase_counted().expect("nothing to erase");
+        preview.hold().update("").expect("nothing to show");
+        preview.hold().erase_counted().expect("nothing to erase");
         assert_eq!(recorder.calls(), Vec::<Vec<String>>::new());
-        assert_eq!(preview.sent_graphemes(), 0);
+        assert_eq!(tracked(&preview), 0);
     }
 
     #[cfg(unix)]
@@ -814,13 +1336,13 @@ mod tests {
         let combining = tests_support::RecordingHerdr::new("preview-combining");
         let preview = preview_for(&combining);
         // "e" plus U+0301 is one grapheme cluster of two code points.
-        preview.show("spawn e\u{301}").expect("first");
-        preview.show("spawn x").expect("second");
+        preview.hold().update("spawn e\u{301}").expect("first");
+        preview.hold().update("spawn x").expect("second");
         assert_eq!(
             combining.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "spawn e\u{301}"],
-                vec!["pane", "send-keys", "w1:p2", "backspace"],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "x"],
             ]
         );
@@ -829,13 +1351,13 @@ mod tests {
         let emoji_preview = preview_for(&emoji);
         // A thumbs-up with a skin-tone modifier is one cluster of two code
         // points too; the space before it is the second erased grapheme.
-        emoji_preview.show("ok 👍🏽").expect("first");
-        emoji_preview.show("ok").expect("second");
+        emoji_preview.hold().update("ok 👍🏽").expect("first");
+        emoji_preview.hold().update("ok").expect("second");
         assert_eq!(
             emoji.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "ok 👍🏽"],
-                vec!["pane", "send-keys", "w1:p2", "backspace", "backspace"],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}\u{7f}"],
             ]
         );
     }
@@ -845,10 +1367,10 @@ mod tests {
     fn erasing_counts_graphemes_not_chars_or_bytes() {
         let recorder = tests_support::RecordingHerdr::new("preview-erase-graphemes");
         let preview = preview_for(&recorder);
-        preview.show("ok 👍🏽 e\u{301}").expect("show");
-        preview.erase_all().expect("erase");
-        let mut erased = vec!["pane", "send-keys", "w1:p2"];
-        erased.extend(vec!["backspace"; 6]);
+        preview.hold().update("ok 👍🏽 e\u{301}").expect("show");
+        preview.hold().erase_counted().expect("erase");
+        let keys = BACKSPACE.repeat(6);
+        let erased = vec!["pane", "send-text", "w1:p2", &keys];
         assert_eq!(
             recorder.calls(),
             vec![vec!["pane", "send-text", "w1:p2", "ok 👍🏽 e\u{301}"], erased,]
@@ -860,26 +1382,26 @@ mod tests {
     fn a_shared_multibyte_prefix_is_kept_whole() {
         let combining = tests_support::RecordingHerdr::new("preview-shared-combining");
         let preview = preview_for(&combining);
-        preview.show("éa").expect("first");
-        preview.show("éb").expect("second");
+        preview.hold().update("éa").expect("first");
+        preview.hold().update("éb").expect("second");
         assert_eq!(
             combining.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "éa"],
-                vec!["pane", "send-keys", "w1:p2", "backspace"],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "b"],
             ]
         );
 
         let emoji = tests_support::RecordingHerdr::new("preview-shared-emoji");
         let emoji_preview = preview_for(&emoji);
-        emoji_preview.show("ok 👍🏽 x").expect("first");
-        emoji_preview.show("ok 👍🏽 y").expect("second");
+        emoji_preview.hold().update("ok 👍🏽 x").expect("first");
+        emoji_preview.hold().update("ok 👍🏽 y").expect("second");
         assert_eq!(
             emoji.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "ok 👍🏽 x"],
-                vec!["pane", "send-keys", "w1:p2", "backspace"],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "y"],
             ]
         );
@@ -887,30 +1409,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn the_preview_sends_only_backspaces_and_no_control_characters() {
+    fn the_preview_types_no_control_character_but_its_backspaces() {
         let recorder = tests_support::RecordingHerdr::new("preview-keys");
         let preview = preview_for(&recorder);
-        preview.show("hello\nworld\tagain\r").expect("first");
-        preview.show("hello").expect("second");
-        let calls = recorder.calls();
-        let mut erased = vec!["pane", "send-keys", "w1:p2"];
-        erased.extend(vec!["backspace"; 12]);
+        preview
+            .hold()
+            .update("hello\nworld\tagain\r")
+            .expect("first");
+        preview.hold().update("hello").expect("second");
+        let keys = BACKSPACE.repeat(12);
+        let erased = vec!["pane", "send-text", "w1:p2", &keys];
         assert_eq!(
-            calls,
+            recorder.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "hello world again"],
                 erased,
             ]
         );
-        for call in &calls {
-            match call.get(1).map(String::as_str) {
-                Some("send-keys") => {
-                    assert!(call[3..].iter().all(|key| key == "backspace"), "{call:?}")
-                }
-                Some("send-text") => assert!(!call[3].contains(['\r', '\n', '\t']), "{call:?}"),
-                other => panic!("an unexpected preview call {other:?}: {call:?}"),
-            }
-        }
     }
 
     #[cfg(unix)]
@@ -923,16 +1438,16 @@ mod tests {
              exit 1;; esac;; esac",
         );
         let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("first");
+        preview.hold().update("spawn worker").expect("first");
         assert_eq!(
-            preview.show("spawn worker tasks"),
-            Err(DeliveryError::Rejected("pane_busy".into()))
+            preview.hold().update("spawn worker tasks"),
+            Err("pane_busy".to_string())
         );
-        assert_eq!(preview.sent_graphemes(), 12);
-        preview.erase_all().expect("erase");
-        assert_eq!(preview.sent_graphemes(), 0);
-        let mut erased = vec!["pane", "send-keys", "w1:p2"];
-        erased.extend(vec!["backspace"; 12]);
+        assert_eq!(tracked(&preview), 12);
+        preview.hold().erase_counted().expect("erase");
+        assert_eq!(tracked(&preview), 0);
+        let keys = BACKSPACE.repeat(12);
+        let erased = vec!["pane", "send-text", "w1:p2", &keys];
         assert_eq!(
             recorder.calls(),
             vec![
@@ -945,25 +1460,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_failed_preview_send_keys_leaves_the_successfully_sent_text_counted() {
+    fn a_failed_erase_leaves_the_successfully_sent_text_counted() {
         let recorder = tests_support::RecordingHerdr::with_policy(
             "preview-fail-keys",
-            "if [ \"$2\" = send-keys ]; then \
+            "case \"$4\" in *\"$(printf '\\177')\"*) \
              printf '%s\\n' '{\"error\":{\"code\":\"pane_busy\",\"message\":\"busy\"}}'; \
-             exit 1; fi",
+             exit 1;; esac",
         );
         let preview = preview_for(&recorder);
-        preview.show("spawn worker tas").expect("first");
+        preview.hold().update("spawn worker tas").expect("first");
         assert_eq!(
-            preview.show("spawn worker tasks in"),
+            preview.hold().update("spawn worker tasks in"),
+            Err("pane_busy".to_string())
+        );
+        assert_eq!(tracked(&preview), 16);
+        assert_eq!(
+            preview.hold().erase_counted(),
             Err(DeliveryError::Rejected("pane_busy".into()))
         );
-        assert_eq!(preview.sent_graphemes(), 16);
-        assert_eq!(
-            preview.erase_all(),
-            Err(DeliveryError::Rejected("pane_busy".into()))
-        );
-        assert_eq!(preview.sent_graphemes(), 16);
+        assert_eq!(tracked(&preview), 16);
     }
 
     #[cfg(unix)]
@@ -976,24 +1491,17 @@ mod tests {
              exit 1;; esac;; esac",
         );
         let preview = preview_for(&recorder);
-        preview.show("spawn worker tas").expect("first");
+        preview.hold().update("spawn worker tas").expect("first");
         assert_eq!(
-            preview.show("spawn worker tasks in"),
-            Err(DeliveryError::Rejected("pane_busy".into()))
+            preview.hold().update("spawn worker tasks in"),
+            Err("pane_busy".to_string())
         );
-        assert_eq!(preview.sent_graphemes(), 13);
+        assert_eq!(tracked(&preview), 13);
         assert_eq!(
             recorder.calls(),
             vec![
                 vec!["pane", "send-text", "w1:p2", "spawn worker tas"],
-                vec![
-                    "pane",
-                    "send-keys",
-                    "w1:p2",
-                    "backspace",
-                    "backspace",
-                    "backspace"
-                ],
+                vec!["pane", "send-text", "w1:p2", "\u{7f}\u{7f}\u{7f}"],
                 vec!["pane", "send-text", "w1:p2", "tasks in"],
             ]
         );
@@ -1003,7 +1511,7 @@ mod tests {
     fn insert_only_never_calls_submit() {
         let fake = FakeDeliverer::ok();
         assert_eq!(
-            deliver(&fake, false, Some("claude"), "w1:p2", "hello"),
+            deliver_now(&fake, false, Some("claude"), "w1:p2", "hello"),
             Ok(())
         );
         assert_eq!(
@@ -1016,7 +1524,7 @@ mod tests {
     fn submit_calls_submit_when_an_agent_is_named() {
         let fake = FakeDeliverer::ok();
         assert_eq!(
-            deliver(&fake, true, Some("claude"), "w1:p2", "hello"),
+            deliver_now(&fake, true, Some("claude"), "w1:p2", "hello"),
             Ok(())
         );
         assert_eq!(
@@ -1028,7 +1536,7 @@ mod tests {
     #[test]
     fn submit_falls_back_to_insert_when_no_agent_is_named() {
         let fake = FakeDeliverer::ok();
-        assert_eq!(deliver(&fake, true, None, "w1:p2", "hello"), Ok(()));
+        assert_eq!(deliver_now(&fake, true, None, "w1:p2", "hello"), Ok(()));
         assert_eq!(
             fake.calls(),
             vec![Call::Insert("w1:p2".into(), "hello".into())]
@@ -1042,7 +1550,7 @@ mod tests {
         // Defend against both, since Some("").is_some() alone would submit to
         // a pane the criterion requires only an insert into.
         let fake = FakeDeliverer::ok();
-        assert_eq!(deliver(&fake, true, Some(""), "w1:p2", "hello"), Ok(()));
+        assert_eq!(deliver_now(&fake, true, Some(""), "w1:p2", "hello"), Ok(()));
         assert_eq!(
             fake.calls(),
             vec![Call::Insert("w1:p2".into(), "hello".into())]
@@ -1052,7 +1560,7 @@ mod tests {
     #[test]
     fn a_rejected_call_is_propagated_unchanged() {
         let fake = FakeDeliverer::failing(DeliveryError::Rejected("pane_not_found".into()));
-        let result = deliver(&fake, false, None, "w99:p99", "hello");
+        let result = deliver_now(&fake, false, None, "w99:p99", "hello");
         assert_eq!(
             result,
             Err(DeliveryError::Rejected("pane_not_found".into()))
@@ -1399,7 +1907,6 @@ mod tests {
             deliverer.insert("w1:p2", "hello"),
             deliverer.submit("w1:p2", "hello"),
             deliverer.notify("title", "body"),
-            deliverer.send_keys("w1:p2", &["backspace"]),
         ] {
             assert!(
                 matches!(result, Err(DeliveryError::TimedOut { .. })),
@@ -1412,140 +1919,5 @@ mod tests {
     fn the_bound_is_ten_seconds() {
         assert_eq!(BOUND, Duration::from_secs(10));
         assert_eq!(HerdrDeliverer::with_binary("herdr").bound, BOUND);
-    }
-
-    #[test]
-    fn a_kept_preview_matches_the_whole_box_tail_or_a_deleted_prefix_only() {
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn worker"),
-            KeptMatch::Whole
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "agent output\n> spawn worker"),
-            KeptMatch::Whole
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn wor"),
-            KeptMatch::Prefix(9)
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "> spawn worke"),
-            KeptMatch::Prefix(11)
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn worker tasks"),
-            KeptMatch::Changed
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn worker and more"),
-            KeptMatch::Changed
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn worker spawn"),
-            KeptMatch::Changed
-        );
-        assert_eq!(matched_kept_prefix("spawn worker", ""), KeptMatch::Changed);
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "something else"),
-            KeptMatch::Changed
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "wrote files"),
-            KeptMatch::Changed
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn worker", "spawn"),
-            KeptMatch::Prefix(5)
-        );
-        assert_eq!(matched_kept_prefix("", "anything"), KeptMatch::Changed);
-    }
-
-    #[test]
-    fn a_kept_preview_prefix_counts_graphemes_not_chars_or_bytes() {
-        assert_eq!(
-            matched_kept_prefix("ok 👍🏽 e\u{301}", "ok 👍🏽"),
-            KeptMatch::Prefix(4)
-        );
-        assert_eq!(
-            matched_kept_prefix("spawn e\u{301}x", "spawn e\u{301}"),
-            KeptMatch::Prefix(7)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn erasing_a_kept_prefix_sends_only_its_backspaces_and_forgets_the_preview() {
-        let recorder = tests_support::RecordingHerdr::new("preview-erase-prefix");
-        let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("show");
-        let matched = preview.kept_match("spawn wor");
-        assert_eq!(matched, KeptMatch::Prefix(9));
-        preview.erase_matched(matched).expect("erase");
-        assert_eq!(preview.sent_graphemes(), 0);
-        preview.show("hi there").expect("new preview");
-        let mut erased = vec!["pane", "send-keys", "w1:p2"];
-        erased.extend(vec!["backspace"; 9]);
-        assert_eq!(
-            recorder.calls(),
-            vec![
-                vec!["pane", "send-text", "w1:p2", "spawn worker"],
-                erased,
-                vec!["pane", "send-text", "w1:p2", "hi there"],
-            ]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn erasing_a_changed_box_sends_nothing_and_forgets_the_preview() {
-        let recorder = tests_support::RecordingHerdr::new("preview-erase-changed");
-        let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("show");
-        let matched = preview.kept_match("spawn worker tasks");
-        assert_eq!(matched, KeptMatch::Changed);
-        preview.erase_matched(matched).expect("erase");
-        assert_eq!(preview.sent_graphemes(), 0);
-        assert_eq!(
-            recorder.calls(),
-            vec![vec!["pane", "send-text", "w1:p2", "spawn worker"]]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_kept_erase_keeps_the_tracked_text_for_a_retry() {
-        let recorder = tests_support::RecordingHerdr::with_policy(
-            "preview-kept-erase-fail",
-            "if [ \"$2\" = send-keys ]; then exit 1; fi",
-        );
-        let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("show");
-        assert_eq!(
-            preview.erase_matched(KeptMatch::Prefix(9)),
-            Err(DeliveryError::Rejected(String::new()))
-        );
-        assert_eq!(preview.sent_graphemes(), 12);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn retaining_a_kept_prefix_makes_the_next_show_erase_only_that_prefix() {
-        let recorder = tests_support::RecordingHerdr::new("preview-retain-prefix");
-        let preview = preview_for(&recorder);
-        preview.show("spawn worker").expect("show");
-        assert_eq!(preview.kept_match("spawn wor"), KeptMatch::Prefix(9));
-        preview.retain_prefix(9);
-        assert_eq!(preview.sent_graphemes(), 9);
-        preview.show("hi there").expect("replace");
-        let mut erased = vec!["pane", "send-keys", "w1:p2"];
-        erased.extend(vec!["backspace"; 9]);
-        assert_eq!(
-            recorder.calls(),
-            vec![
-                vec!["pane", "send-text", "w1:p2", "spawn worker"],
-                erased,
-                vec!["pane", "send-text", "w1:p2", "hi there"],
-            ]
-        );
     }
 }

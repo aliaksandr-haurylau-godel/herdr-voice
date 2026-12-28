@@ -5,7 +5,8 @@
 //! of the partial is committed once the same prefix appears in two consecutive
 //! partials; the display is the committed text plus whatever of the current
 //! partial still follows it, with the words the engine repeated from the
-//! overlap removed.
+//! overlap removed. An answer loses its ellipses before any of that, so a pause
+//! never ends a sentence.
 
 use super::sanitize::sanitize;
 use crate::rewrite::case::{is_closing, is_opening};
@@ -16,6 +17,10 @@ use crate::rewrite::case::{is_closing, is_opening};
 pub(crate) struct Commit {
     committed: String,
     stable: Option<String>,
+    /// What the last answer left uncommitted.
+    open: String,
+    /// How many words the last answer had.
+    words: usize,
 }
 
 /// What one partial changed.
@@ -23,8 +28,8 @@ pub(crate) struct Commit {
 pub(crate) struct Update {
     /// The text to show: the committed text plus the uncommitted remainder.
     pub display: String,
-    /// Whether this partial committed a prefix, so the audio window moves to
-    /// the live edge minus the overlap.
+    /// Whether this partial committed a prefix, so the audio window moves up
+    /// behind it.
     pub committed: bool,
 }
 
@@ -34,33 +39,56 @@ impl Commit {
         &self.committed
     }
 
-    /// Takes one engine answer as returned: sanitized, stripped of its overlap
-    /// with the committed text, judged for commit, and turned into the display
-    /// text.
+    /// How much of `length`, the length of the audio the last answer was given
+    /// for, the words it left open take up. An answer carries no times, so its
+    /// words count as equally long.
+    pub(crate) fn open_part_of(&self, length: u64) -> u64 {
+        let count = |words: usize| u64::try_from(words).unwrap_or(u64::MAX);
+        let open = count(self.open.split_whitespace().count());
+        length.saturating_mul(open) / count(self.words).max(1)
+    }
+
+    /// Commits everything the last answer left open, and says whether there was
+    /// anything.
+    pub(crate) fn commit_open(&mut self) -> bool {
+        if self.open.is_empty() {
+            return false;
+        }
+        append(&mut self.committed, &std::mem::take(&mut self.open));
+        self.stable = None;
+        true
+    }
+
+    /// Takes one engine answer as returned: sanitized, stripped of its ellipses
+    /// and of its overlap with the committed text, judged for commit, and
+    /// turned into the display text.
     pub(crate) fn observe(&mut self, raw: &str) -> Update {
-        let sanitized = sanitize(raw);
+        let sanitized = strip_ellipses(&sanitize(raw));
+        self.words = sanitized.split_whitespace().count();
         let partial = strip_overlap(&self.committed, &sanitized);
         match sentence_prefix(&partial) {
             Some(p) if self.stable.as_deref() == Some(p) => {
                 append(&mut self.committed, p);
                 self.stable = None;
-                let remainder = partial[p.len()..].trim_start();
+                self.open = partial[p.len()..].trim_start().to_string();
                 Update {
-                    display: join(&self.committed, remainder),
+                    display: join(&self.committed, &self.open),
                     committed: true,
                 }
             }
             Some(p) => {
                 self.stable = Some(p.to_string());
+                self.open = partial;
                 Update {
-                    display: join(&self.committed, &partial),
+                    display: join(&self.committed, &self.open),
                     committed: false,
                 }
             }
             None => {
                 self.stable = None;
+                self.open = partial;
                 Update {
-                    display: join(&self.committed, &partial),
+                    display: join(&self.committed, &self.open),
                     committed: false,
                 }
             }
@@ -82,6 +110,70 @@ fn append(committed: &mut String, sentence: &str) {
         committed.push(' ');
     }
     committed.push_str(sentence);
+}
+
+/// The marks around an ellipsis that go with it when they hold nothing else.
+const PAIRS: [(char, char); 9] = [
+    ('"', '"'),
+    ('\'', '\''),
+    ('`', '`'),
+    ('\u{00AB}', '\u{00BB}'),
+    ('\u{2018}', '\u{2019}'),
+    ('\u{201C}', '\u{201D}'),
+    ('\u{2039}', '\u{203A}'),
+    ('(', ')'),
+    ('[', ']'),
+];
+
+/// `text` without its ellipses: three or more dots in a row, or U+2026. The
+/// words around one stay a space apart, a mark behind one moves up to the word
+/// before it, and quotation marks that held nothing else go too.
+fn strip_ellipses(text: &str) -> String {
+    let text = text.replace('\u{2026}', "...");
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some((before, after)) = rest.split_once("...") {
+        out = (out + before).trim_end().to_string();
+        rest = after.trim_start_matches('.').trim_start();
+        while let Some((before, after)) = without_pair(&out, rest) {
+            rest = after.trim_start();
+            out = before.trim_end().to_string();
+        }
+        if !moves_up(rest) {
+            out.push(' ');
+        }
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `before` and `after` without the pair of marks that meets between them. A
+/// mark right behind a word closes a quotation and opens none.
+fn without_pair<'a, 'b>(before: &'a str, after: &'b str) -> Option<(&'a str, &'b str)> {
+    let (open, close) = (before.chars().next_back()?, after.chars().next()?);
+    let before = before.strip_suffix(open)?;
+    let opens = before
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '['));
+    (opens && PAIRS.contains(&(open, close))).then(|| (before, &after[close.len_utf8()..]))
+}
+
+/// Whether `rest`, the text behind an ellipsis, begins with a mark that belongs
+/// to the word before it.
+fn moves_up(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    let Some(mark) = chars.next() else {
+        return false;
+    };
+    let next = chars.next();
+    match mark {
+        // A dot in front of anything else begins a path or a file name.
+        '.' => next.is_none_or(|c| c.is_whitespace() || is_closing(c)),
+        // These open a quotation too, or stand for a dropped letter.
+        '"' | '\'' | '`' | '\u{2019}' => !next.is_some_and(char::is_alphanumeric),
+        _ => is_sentence_punctuation(mark) || is_closing(mark),
+    }
 }
 
 /// The longest prefix of `partial` that ends in a sentence terminator: a `.`,
@@ -491,5 +583,30 @@ mod tests {
             empty.display, "",
             "an empty partial shows only committed text"
         );
+    }
+
+    #[test]
+    fn an_answer_loses_its_ellipses() {
+        for (raw, expected) in [
+            ("so... spawn agents", "so spawn agents"),
+            ("so...spawn agents", "so spawn agents"),
+            ("so\u{2026} spawn agents", "so spawn agents"),
+            ("so\u{2026}spawn agents", "so spawn agents"),
+            ("wait...?", "wait?"),
+            ("wait ...?", "wait?"),
+            ("\"hi ...\"", "\"hi\""),
+            ("he said \"...\" loudly", "he said loudly"),
+            ("he said \"...\", then left", "he said, then left"),
+            ("he said (\"...\") loudly", "he said loudly"),
+            ("\"hi\" ... \"yes\"", "\"hi\" \"yes\""),
+            ("he said \" hello \" there", "he said \" hello \" there"),
+            ("open ../lib/foo.rs", "open ../lib/foo.rs"),
+        ] {
+            assert_eq!(
+                Commit::default().observe(raw).display,
+                expected,
+                "answer {raw:?}"
+            );
+        }
     }
 }

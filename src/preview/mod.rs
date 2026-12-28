@@ -3,8 +3,10 @@
 //!
 //! A poller thread of its own re-transcribes the uncommitted tail of the
 //! recording through the configured `[stt] engine = "http"` endpoint every
-//! `poll_ms`, cleans the answer, commits sentence-terminated prefixes once
-//! they stop changing, and publishes the committed text with the current tail.
+//! `poll_ms`, cleans the answer and leaves out ellipses, commits
+//! sentence-terminated prefixes once they stop changing, and commits the words
+//! still open before a request would have to leave out audio, then publishes
+//! the committed text with the current tail.
 //! Only a hold starts one, and only when `[preview] enabled` is on; every
 //! other take runs exactly as it did without this module.
 
