@@ -20,6 +20,7 @@ submitted for you.
 - **Inserts, never sends.** The text lands in the input box. Stack several takes,
   edit them, send when you are ready.
 - **Live preview.** With `[preview] enabled` and `[stt] engine = "http"`, holding a key shows the transcript in the input box while you speak, and the finished transcript replaces it on release; a failed transcription keeps the preview and says so.
+  Words you type behind the preview stay: the finished transcript then goes to the plugin log instead of the box, and a toast says so.
 - **Swappable engines.** Speech recognition runs locally by default, or through any
   Whisper-compatible endpoint, or through a command you name. The rewrite stage uses
   a coding-agent command-line tool found in `PATH`, an OpenAI-compatible endpoint, or
