@@ -16,11 +16,12 @@ use crate::transport::{self, Address};
 /// the failure this bound exists to prevent.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long it waits for a command whose answer waits on real work. Transcribing a
-/// two-second take measured two seconds (`docs/evidence.md`), so the short bound
-/// would report a take that worked as a daemon that never answered — a failure
-/// landing squarely on the successful case.
-pub const WORKING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long it waits for a command whose answer waits on real work. A long take
+/// on a busy server sends each piece separately and can spend minutes in
+/// recognition: five minutes of speech at 9 seconds for each 20 seconds takes
+/// 135 seconds, so the old 2-minute wait reported a take that worked as a daemon
+/// that never answered. Ten minutes covers the longest take the person makes.
+pub const WORKING_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a popup waits for the answer to a reload. The daemon answers it after
 /// the order already in the recorder's queue, and opening a Bluetooth headset can
@@ -247,7 +248,7 @@ mod tests {
     #[test]
     fn the_short_bound_stays_short_and_the_long_one_is_still_bounded() {
         assert!(REPLY_TIMEOUT <= Duration::from_secs(5));
-        assert!(WORKING_TIMEOUT <= Duration::from_secs(300));
+        assert_eq!(WORKING_TIMEOUT, Duration::from_secs(600));
         assert!(WORKING_TIMEOUT > REPLY_TIMEOUT);
     }
 
@@ -269,7 +270,7 @@ mod tests {
     fn the_message_names_the_bound_that_was_actually_used() {
         let outcome = outcome(Err(ClientError::Timeout(WORKING_TIMEOUT)));
         let message = outcome.message.expect("a message");
-        assert!(message.contains("120 seconds"), "got {message:?}");
+        assert!(message.contains("600 seconds"), "got {message:?}");
     }
 
     #[test]
