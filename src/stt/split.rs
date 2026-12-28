@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 /// The longest piece sent as one request.
-const MAX_SECONDS: usize = 28;
+pub(super) const MAX_SECONDS: usize = 28;
 /// The shortest distance from the previous cut to the next one.
 const MIN_SECONDS: usize = 10;
 /// The shortest tail left after the last cut: a sliver of near-silence makes

@@ -15,7 +15,8 @@ use crate::http_failure::{body_note, Cause};
 
 /// A bound turns a hang into a message rather than a leaked thread — the same
 /// reason `src/rewrite/http.rs`'s own `TIMEOUT` exists. Each piece of a split
-/// take gets this bound of its own; nothing bounds the pieces together.
+/// take gets this bound of its own; a whole take (`[stt] whole_takes`) gets it
+/// for each started 28 s of the recording. Nothing bounds the pieces together.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The fixed boundary string for the request's `multipart/form-data` body.
@@ -26,9 +27,13 @@ pub struct HttpEngine {
     token: String,
     model: String,
     language: String,
-    /// The bound `transcribe` gives each request: a whole take or each piece
-    /// of a split one. `new` passes `TIMEOUT`; a test passes a shorter one.
+    /// The bound `transcribe` gives each request: a split piece, or for a
+    /// whole take each started 28 s of the recording. `new` passes `TIMEOUT`;
+    /// a test passes a shorter one.
     timeout: Duration,
+    /// Whether `transcribe` sends the take as one request instead of cutting
+    /// it at pauses (`[stt] whole_takes`).
+    whole_takes: bool,
 }
 
 impl HttpEngine {
@@ -49,7 +54,32 @@ impl HttpEngine {
             model,
             language,
             timeout,
+            whole_takes: false,
         }
+    }
+
+    /// Sends the whole take as one request, whatever its length; `false` keeps
+    /// the cut at pauses.
+    pub fn with_whole_takes(mut self, whole_takes: bool) -> HttpEngine {
+        self.whole_takes = whole_takes;
+        self
+    }
+
+    /// The bound for a whole take: `timeout` (30 s shipped) for each started
+    /// 28 s of the recording, and at least one period. A 60 s recording gets
+    /// 90 s.
+    fn whole_take_bound(&self, samples: usize, rate: u32) -> Duration {
+        let period = u64::from(rate).saturating_mul(super::split::MAX_SECONDS as u64);
+        let periods = if period == 0 || samples == 0 {
+            1
+        } else {
+            u64::try_from(samples)
+                .unwrap_or(u64::MAX)
+                .div_ceil(period)
+                .max(1)
+        };
+        let periods = u32::try_from(periods).unwrap_or(u32::MAX);
+        self.timeout.saturating_mul(periods)
     }
 
     /// Posts one WAV, header and all, to the endpoint and reads `text` out of
@@ -218,6 +248,10 @@ impl Engine for HttpEngine {
         let Ok((samples, rate)) = crate::audio::wav::read(audio) else {
             return self.post(&audio_bytes, bias, self.timeout);
         };
+        if self.whole_takes {
+            let bound = self.whole_take_bound(samples.len(), rate);
+            return self.post(&audio_bytes, bias, bound);
+        }
         let pieces = super::split::pieces(&samples, rate);
         if pieces.len() == 1 {
             return self.post(&audio_bytes, bias, self.timeout);
@@ -1522,6 +1556,177 @@ mod tests {
         );
         let requests = handle.join().expect("server thread");
         assert_eq!(requests.len(), 2, "the slow piece's request was read");
+    }
+
+    /// With the key on, a 60 s take is one request whose `file` part
+    /// is the recorded file byte for byte, and its answer is delivered whole.
+    /// A loud tone makes a re-encode through `f32` and back visible in the
+    /// bytes. With the key off the same take is split as before (the split
+    /// tests above).
+    #[test]
+    fn a_whole_take_is_one_request_carrying_the_files_own_bytes() {
+        let samples = tone_with_pauses(
+            60,
+            0.9,
+            &[(12_000, 13_000), (34_000, 35_000), (52_000, 53_000)],
+        );
+        let path = write_take("a_whole_take_is_one_request", &samples);
+        let file_bytes = std::fs::read(&path).expect("read take");
+        let (url, handle) = respond_many(vec![("200 OK", r#"{"text":"whole take"}"#)]);
+        let engine = HttpEngine::new(url, String::new(), String::new(), "auto".to_string())
+            .with_whole_takes(true);
+        let text = engine.transcribe(&path, "recent terms").expect("text");
+        assert_eq!(text, "whole take");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 1, "a whole take is one request");
+        assert!(
+            file_part(&requests[0]) == file_bytes,
+            "the whole take's file part is the recorded file byte for byte"
+        );
+        assert_eq!(
+            field_value(&requests[0], "prompt").as_deref(),
+            Some("recent terms"),
+            "the whole request carries the bias"
+        );
+    }
+
+    /// The shipped bound, scaled down: it is 30 s for each started 28 s of
+    /// the recording, so a 60 s take gets 90 s. A server answering after 35 s
+    /// (scaled: 250 ms after a 200 ms base, giving a 600 ms bound) is
+    /// delivered with the key on; with it off each piece keeps the 200 ms
+    /// base and times out.
+    #[test]
+    fn a_whole_take_gets_thirty_seconds_for_each_started_twenty_eight() {
+        let samples = tone_with_pauses(
+            60,
+            0.5,
+            &[(12_000, 13_000), (34_000, 35_000), (52_000, 53_000)],
+        );
+        let path = write_take("a_whole_take_bound", &samples);
+        let base = Duration::from_millis(200);
+        let delay = Duration::from_millis(250);
+
+        let (url, handle) = respond_each_after(vec![Some(delay)], r#"{"text":"delivered"}"#);
+        let engine =
+            HttpEngine::with_timeout(url, String::new(), String::new(), "auto".to_string(), base)
+                .with_whole_takes(true);
+        let text = engine
+            .transcribe(&path, "")
+            .expect("the answer arrives inside the whole take's bound");
+        assert_eq!(text, "delivered");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 1, "one request for the whole take");
+
+        let (url, handle) = respond_each_after(vec![Some(delay)], r#"{"text":"piece"}"#);
+        let engine =
+            HttpEngine::with_timeout(url, String::new(), String::new(), "auto".to_string(), base);
+        let error = engine
+            .transcribe(&path, "")
+            .expect_err("with the key off a piece keeps the base bound");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound },
+                    ..
+                }) if *bound == base
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("did not reply within 200 milliseconds"),
+            "got {message}"
+        );
+        let requests = handle.join().expect("server thread");
+        assert_eq!(
+            requests.len(),
+            1,
+            "the take stops at the first timed-out piece"
+        );
+    }
+
+    /// The whole take's bound, hand-computed from the rule "30 s for each
+    /// started 28 s of the recording": 28 s is one start, 29 s is two, 57 s is
+    /// three, and an empty take or unknown rate still gets one period.
+    #[test]
+    fn the_whole_take_bound_counts_started_twenty_eight_second_periods() {
+        let engine = HttpEngine::new(
+            "http://h/v1".to_string(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+        )
+        .with_whole_takes(true);
+        for (seconds, expected) in [
+            (0, 30),
+            (1, 30),
+            (28, 30),
+            (29, 60),
+            (56, 60),
+            (57, 90),
+            (60, 90),
+            (84, 90),
+            (85, 120),
+        ] {
+            assert_eq!(
+                engine.whole_take_bound(seconds * SECOND, RATE),
+                Duration::from_secs(expected),
+                "{seconds} s"
+            );
+        }
+        assert_eq!(
+            engine.whole_take_bound(SECOND, 0),
+            Duration::from_secs(30),
+            "a zero rate still gets one period"
+        );
+    }
+
+    /// A timed-out whole take names the address and the scaled bound
+    /// it used (600 ms for a 60 s take with a 200 ms base) and leaves the
+    /// recording on disk unchanged.
+    #[test]
+    fn a_timed_out_whole_take_names_the_address_and_the_scaled_bound_and_keeps_the_recording() {
+        let samples = tone_with_pauses(60, 0.5, &[]);
+        let path = write_take("a_timed_out_whole_take", &samples);
+        let before = std::fs::read(&path).expect("read take");
+        let (url, handle) = never_answers();
+        let engine = HttpEngine::with_timeout(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+            Duration::from_millis(200),
+        )
+        .with_whole_takes(true);
+        let started = std::time::Instant::now();
+        let error = engine.transcribe(&path, "").expect_err("must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound },
+                    ..
+                }) if *bound == Duration::from_millis(600)
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 600 milliseconds"),
+            "got {message}"
+        );
+        assert!(
+            std::fs::read(&path).expect("the recording is kept") == before,
+            "the recording is unchanged"
+        );
+        handle.join().expect("server thread");
     }
 
     /// A piece of a split take is posted only with at least 100 ms of frames
