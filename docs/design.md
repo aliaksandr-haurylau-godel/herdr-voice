@@ -282,7 +282,7 @@ becomes a message and not a thread that never returns.
 | `herdr pane read`, before recognition, and when verifying a kept preview (erase, dictate, or a new hold's first update) | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line. A kept preview whose read fails is left in place and one journal line says so |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
-| the preview request, while a hold records | 2 seconds | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
+| the preview request, while a hold records | 2 seconds; 16 seconds for the rest of the take once one timed out, so a slow server gets to answer | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
 | `herdr pane send-keys`, the preview's backspaces and the final erase included, and `pane send-text` while a hold previews | 10 seconds each | The failed live preview call is journaled once per take and the take goes on; a kept preview's erase failure is journaled for the action with the next step; the box keeps what the calls that succeeded sent, and the final erase removes only that |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
@@ -296,7 +296,7 @@ send-keys` call bounded at 10 seconds, so the sum is 120 seconds and the worst c
 140 seconds — past the client's 120-second wait. On a hold there is no
 client waiting; the watcher is back within the same sum and the report is the
 journal line. With preview on, the hold's end also waits for an in-flight preview
-request to stop, bounded at 2 seconds, waits for an in-flight preview update to finish — at most a box verification read of 5 seconds and a `send-keys` and a `send-text` call of 10 seconds each — and then erases the preview with one more 10-second call before delivery, so its worst case is 140 seconds. A new hold in a pane that still holds a kept preview reads that pane once, bounded at 5 seconds, on the poller's first update past the `min_hold_ms` gate; a hold that ends without ever updating the preview verifies the kept preview the same way before its final erase. The toast
+request to stop, bounded at 2 seconds, or at 16 once a preview timed out, waits for an in-flight preview update to finish — at most a box verification read of 5 seconds and a `send-keys` and a `send-text` call of 10 seconds each — and then erases the preview with one more 10-second call before delivery, so its worst case is 140 seconds, or 154 once a preview timed out. A new hold in a pane that still holds a kept preview reads that pane once, bounded at 5 seconds, on the poller's first update past the `min_hold_ms` gate; a hold that ends without ever updating the preview verifies the kept preview the same way before its final erase. The toast
 of a delivery failure goes through the same herdr and has its
 own 10-second bound, so when herdr is the program that wedged, the journal line is
 the report to rely on and the toast is best effort.
