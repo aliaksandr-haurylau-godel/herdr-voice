@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::audio::{resample, wav};
 use crate::capture::Snapshot;
@@ -18,6 +19,15 @@ use super::commit::Commit;
 
 /// How much audio the window must hold before a request is sent.
 const MIN_WINDOW_MS: u64 = 1_000;
+
+/// The bound on a take's first preview request. Once one request of the take
+/// times out, every later request of it gets [`MAX_PREVIEW_TIMEOUT`].
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The bound every later preview request of the same take gets after one
+/// timed out, so a request queued behind the abandoned one still gets its
+/// answer.
+const MAX_PREVIEW_TIMEOUT: Duration = Duration::from_secs(16);
 
 /// The tuning of one take's poller, from `[preview]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +71,7 @@ impl Poller {
             commit: Commit::default(),
             window_start_ms: 0,
             reported: false,
+            bound: PREVIEW_TIMEOUT,
         };
         let thread = std::thread::spawn(move || run(runner));
         Self {
@@ -140,6 +151,9 @@ struct Runner {
     /// until a commit, then the edge at that commit minus the overlap.
     window_start_ms: u64,
     reported: bool,
+    /// The bound the next preview request gets: [`PREVIEW_TIMEOUT`] until one
+    /// request of the take times out, then [`MAX_PREVIEW_TIMEOUT`].
+    bound: Duration,
 }
 
 impl Runner {
@@ -183,7 +197,7 @@ impl Runner {
         }
         let answer = self
             .engine
-            .transcribe_wav(&wav_bytes, self.commit.committed());
+            .transcribe_wav(&wav_bytes, self.commit.committed(), self.bound);
         if self.stop.load(Ordering::SeqCst) {
             // The take ended while the request was out: its answer is dropped.
             return;
@@ -196,7 +210,12 @@ impl Runner {
                 }
                 (self.on_display)(update.display);
             }
-            Err(why) => self.fail(&why.to_string()),
+            Err(why) => {
+                if why.timed_out() {
+                    self.bound = MAX_PREVIEW_TIMEOUT;
+                }
+                self.fail(&why.to_string());
+            }
         }
     }
 
@@ -656,11 +675,13 @@ mod tests {
             &self,
             _wav: &[u8],
             bias: &str,
+            bound: Duration,
         ) -> Result<String, crate::stt::EngineError> {
             if let Ok(mut listed) = self.calls.lock() {
                 listed.push(PreviewCall {
                     samples: 0,
                     prompt: bias.to_string(),
+                    bound,
                 });
             }
             if self.calls.lock().map_or(0, |c| c.len()) == 1 {
@@ -722,5 +743,406 @@ mod tests {
         assert!(displays.lock().unwrap().is_empty());
         clock.advance(1_000);
         assert!(calls.lock().unwrap().is_empty());
+    }
+
+    /// One scripted answer of [`BoundSamples`].
+    #[derive(Clone)]
+    enum ScriptedOutcome {
+        Text(&'static str),
+        TimedOut,
+        Status(u16),
+        Refused,
+        Other,
+        Blocked {
+            gate: Arc<crate::gate::Gate>,
+            text: &'static str,
+        },
+    }
+
+    /// A samples engine whose answers follow a script and which records the
+    /// bound each request carried. A `TimedOut` answer reports the timeout the
+    /// real engine would report for the bound handed in.
+    struct BoundSamples {
+        script: Mutex<std::collections::VecDeque<ScriptedOutcome>>,
+        bounds: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl BoundSamples {
+        fn new(script: Vec<ScriptedOutcome>) -> (Self, Arc<Mutex<Vec<Duration>>>) {
+            let bounds = Arc::new(Mutex::new(Vec::new()));
+            (
+                Self {
+                    script: Mutex::new(script.into()),
+                    bounds: Arc::clone(&bounds),
+                },
+                bounds,
+            )
+        }
+    }
+
+    impl SamplesEngine for BoundSamples {
+        fn transcribe_wav(
+            &self,
+            _wav: &[u8],
+            _bias: &str,
+            bound: Duration,
+        ) -> Result<String, crate::stt::EngineError> {
+            self.bounds.lock().unwrap().push(bound);
+            let outcome = {
+                let mut script = self.script.lock().unwrap();
+                if script.len() > 1 {
+                    script.pop_front().expect("a scripted outcome")
+                } else {
+                    script.front().cloned().expect("a scripted outcome")
+                }
+            };
+            let failed = |cause| {
+                crate::stt::EngineError::Http(crate::stt::http::HttpError::Failed {
+                    url: "http://h/inference".to_string(),
+                    cause,
+                })
+            };
+            match outcome {
+                ScriptedOutcome::Text(text) => Ok(text.to_string()),
+                ScriptedOutcome::TimedOut => {
+                    Err(failed(crate::http_failure::Cause::TimedOut { bound }))
+                }
+                ScriptedOutcome::Status(status) => {
+                    Err(failed(crate::http_failure::Cause::Answered {
+                        status,
+                        explanation: "busy".to_string(),
+                    }))
+                }
+                ScriptedOutcome::Refused => {
+                    Err(failed(crate::http_failure::Cause::ConnectionRefused))
+                }
+                ScriptedOutcome::Other => Err(failed(crate::http_failure::Cause::Other {
+                    detail: "dns error".to_string(),
+                })),
+                ScriptedOutcome::Blocked { gate, text } => {
+                    gate.enter();
+                    Ok(text.to_string())
+                }
+            }
+        }
+    }
+
+    fn wait_bounds(bounds: &Arc<Mutex<Vec<Duration>>>, count: usize) -> Vec<Duration> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let seen = bounds.lock().unwrap().clone();
+            if seen.len() >= count {
+                return seen;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} preview requests, got {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Advances the clock one poll interval, waits for the `count`-th preview
+    /// request, then waits for the poller to park on the next deadline.
+    fn next_tick(
+        clock: &TestClock,
+        bounds: &Arc<Mutex<Vec<Duration>>>,
+        count: usize,
+        parked: u64,
+    ) -> Vec<Duration> {
+        clock.advance(100);
+        let seen = wait_bounds(bounds, count);
+        park(clock, parked);
+        seen
+    }
+
+    /// A timed-out preview request raises the bound to 16 seconds for every
+    /// later request of the recording; the first failure is reported once per
+    /// recording, naming the bound the first request had (checks 2 and 5).
+    #[test]
+    fn a_timed_out_preview_request_raises_every_later_bound_to_sixteen_seconds() {
+        let sink = sink();
+        let (engine, bounds) = BoundSamples::new(vec![
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::Text("recovered"),
+        ]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(1.0)));
+        for count in 1..=6 {
+            next_tick(&clock, &bounds, count, count as u64 + 1);
+        }
+        assert_eq!(
+            bounds.lock().unwrap().clone(),
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+            ]
+        );
+        let shown = wait_texts(&displays, 1);
+        assert_eq!(shown, vec!["recovered".to_string()]);
+        let reported = failures.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1, "one line per take: {reported:?}");
+        assert!(reported[0].contains("within 2 seconds"), "{reported:?}");
+        assert!(reported[0].contains("http://h/inference"), "{reported:?}");
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    /// After a timeout raises the bound, a success keeps it there, and the
+    /// next recording starts again at 2 seconds (check 2).
+    #[test]
+    fn a_success_keeps_the_reached_bound_and_a_new_recording_starts_at_two_seconds() {
+        let ended_sink = sink();
+        let (engine, bounds) = BoundSamples::new(vec![
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::Text("one"),
+            ScriptedOutcome::Text("two"),
+        ]);
+        let clock = Arc::new(TestClock::default());
+        let (_displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&ended_sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        ended_sink.push(Event::Samples(tone(1.0)));
+        for count in 1..=3 {
+            next_tick(&clock, &bounds, count, count as u64 + 1);
+        }
+        assert_eq!(
+            bounds.lock().unwrap().clone(),
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+            ]
+        );
+        poller.stop().expect("the poller ends cleanly");
+
+        let fresh_sink = sink();
+        let (engine, next_bounds) = BoundSamples::new(vec![ScriptedOutcome::Text("fresh")]);
+        let clock = Arc::new(TestClock::default());
+        let (_displays, _failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&fresh_sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        fresh_sink.push(Event::Samples(tone(1.0)));
+        next_tick(&clock, &next_bounds, 1, 2);
+        assert_eq!(
+            next_bounds.lock().unwrap().clone(),
+            vec![Duration::from_secs(2)]
+        );
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    /// A bad status, a refused connection and another transport failure
+    /// leave the bound where it was; only a timeout raises it (check 4).
+    #[test]
+    fn a_failure_that_is_not_a_timeout_leaves_the_bound_alone() {
+        let sink = sink();
+        let (engine, bounds) = BoundSamples::new(vec![
+            ScriptedOutcome::Status(503),
+            ScriptedOutcome::Refused,
+            ScriptedOutcome::Other,
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::Status(500),
+            ScriptedOutcome::Text("ok"),
+        ]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(1.0)));
+        for count in 1..=6 {
+            next_tick(&clock, &bounds, count, count as u64 + 1);
+        }
+        assert_eq!(
+            bounds.lock().unwrap().clone(),
+            vec![
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(16),
+                Duration::from_secs(16),
+            ]
+        );
+        let shown = wait_texts(&displays, 1);
+        assert_eq!(shown, vec!["ok".to_string()]);
+        let reported = failures.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1, "one line per take: {reported:?}");
+        assert!(reported[0].contains("status 503"), "{reported:?}");
+        poller.stop().expect("the poller ends cleanly");
+    }
+
+    /// When the take ends, a preview request in flight carries the bound the
+    /// recording has reached (16 seconds after a timeout), and its answer is
+    /// dropped: no preview text appears after the stop (check 6).
+    #[test]
+    fn stopping_drops_an_answer_from_a_request_with_the_raised_bound() {
+        let sink = sink();
+        let gate = Arc::new(crate::gate::Gate::default());
+        let (engine, bounds) = BoundSamples::new(vec![
+            ScriptedOutcome::TimedOut,
+            ScriptedOutcome::Blocked {
+                gate: Arc::clone(&gate),
+                text: "late answer",
+            },
+        ]);
+        let clock = Arc::new(TestClock::default());
+        let (displays, failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            Arc::new(engine),
+            options(),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(1.0)));
+        next_tick(&clock, &bounds, 1, 2);
+        clock.advance(100);
+        gate.wait_until_entered();
+        assert_eq!(
+            bounds.lock().unwrap().clone(),
+            vec![Duration::from_secs(2), Duration::from_secs(16)]
+        );
+        poller.request_stop();
+        gate.open();
+        poller.join().expect("the poller ends cleanly");
+        assert!(
+            displays.lock().unwrap().is_empty(),
+            "the in-flight answer is dropped: {:?}",
+            displays.lock().unwrap()
+        );
+        assert_eq!(failures.lock().unwrap().len(), 1, "one line per take");
+        clock.advance(1_000);
+        assert_eq!(bounds.lock().unwrap().len(), 2, "no call after stop");
+    }
+
+    /// A samples engine that behaves like a server answering one request at a
+    /// time and still finishing a request whose client stopped waiting: each
+    /// request starts when the previous answer is done, and the clock moves
+    /// as the client waits, either to the answer or to the bound.
+    struct SingleSlotSamples {
+        clock: Arc<TestClock>,
+        service_ms: u64,
+        busy_until_ms: Mutex<u64>,
+        bounds: Arc<Mutex<Vec<Duration>>>,
+    }
+
+    impl SamplesEngine for SingleSlotSamples {
+        fn transcribe_wav(
+            &self,
+            _wav: &[u8],
+            _bias: &str,
+            bound: Duration,
+        ) -> Result<String, crate::stt::EngineError> {
+            self.bounds.lock().unwrap().push(bound);
+            let arrived = self.clock.now();
+            let finish = {
+                let mut busy = self.busy_until_ms.lock().unwrap();
+                let finish = (*busy).max(arrived) + self.service_ms;
+                *busy = finish;
+                finish
+            };
+            let bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+            if finish <= arrived + bound_ms {
+                self.clock.advance(finish - arrived);
+                Ok("text after the queue".to_string())
+            } else {
+                self.clock.advance(bound_ms);
+                Err(crate::stt::EngineError::Http(
+                    crate::stt::http::HttpError::Failed {
+                        url: "http://h/inference".to_string(),
+                        cause: crate::http_failure::Cause::TimedOut { bound },
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Check 2: against a server that answers one request at a time and
+    /// needs 7 seconds for each, also when it finishes the abandoned request
+    /// first, the first request times out at 2 seconds and the second gets
+    /// 16 seconds, waits behind the abandoned request and shows text.
+    #[test]
+    fn a_single_slot_slow_server_shows_text_on_the_second_request() {
+        let sink = sink();
+        let clock = Arc::new(TestClock::default());
+        let bounds = Arc::new(Mutex::new(Vec::new()));
+        let engine = Arc::new(SingleSlotSamples {
+            clock: Arc::clone(&clock),
+            service_ms: 7_000,
+            busy_until_ms: Mutex::new(0),
+            bounds: Arc::clone(&bounds),
+        });
+        let (displays, failures, on_display, on_failure) = callbacks();
+        let mut poller = Poller::start(
+            snapshot_of(&sink),
+            engine,
+            Options {
+                poll_ms: 750,
+                tail_ms: 10_000,
+                overlap_ms: 1_000,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            on_display,
+            on_failure,
+        );
+        park(&clock, 1);
+        sink.push(Event::Samples(tone(1.0)));
+        clock.advance(750);
+        let seen = wait_bounds(&bounds, 1);
+        park(&clock, 2);
+        assert_eq!(seen, vec![Duration::from_secs(2)]);
+
+        // The first request timed out at 2.75 s. The next poll at 3 s sends
+        // the second: the server finishes the abandoned request at 7.75 s and
+        // answers this one at 14.75 s, inside its 16-second bound.
+        clock.advance(250);
+        let seen = wait_bounds(&bounds, 2);
+        let shown = wait_texts(&displays, 1);
+        assert_eq!(seen, vec![Duration::from_secs(2), Duration::from_secs(16)]);
+        assert_eq!(shown, vec!["text after the queue".to_string()]);
+        let reported = failures.lock().unwrap().clone();
+        assert_eq!(reported.len(), 1, "one line per take: {reported:?}");
+        assert!(reported[0].contains("within 2 seconds"), "{reported:?}");
+        poller.stop().expect("the poller ends cleanly");
     }
 }

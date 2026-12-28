@@ -1259,10 +1259,10 @@ fn request_preview_stop(runtime: &Runtime) -> Option<crate::preview::poller::Pol
 }
 
 /// Waits for the poller's thread after the recorder is stopped and before the
-/// take is transcribed: at most the bound on the request in flight (2 seconds)
-/// or on an in-flight preview update — a box verification read (5 seconds)
-/// and up to a `send-keys` and a `send-text` call (10 seconds each) — whose
-/// answer is dropped.
+/// take is transcribed: at most the bound on the request in flight (2 seconds,
+/// or up to 16 seconds after timed-out requests) or on an in-flight preview
+/// update — a box verification read (5 seconds) and up to a `send-keys` and a
+/// `send-text` call (10 seconds each) — whose answer is dropped.
 fn join_preview(runtime: &Runtime, poller: Option<crate::preview::poller::Poller>) {
     let Some(mut poller) = poller else {
         return;

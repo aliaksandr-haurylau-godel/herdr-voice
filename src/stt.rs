@@ -27,8 +27,14 @@ pub trait Engine: Send + Sync {
 /// file to point at. Only the `http` engine offers it; a take with another
 /// engine runs without a preview and exactly as it did before preview existed.
 pub(crate) trait SamplesEngine: Send + Sync {
-    /// `wav` is a complete 16-bit mono WAV file.
-    fn transcribe_wav(&self, wav: &[u8], bias: &str) -> Result<String, EngineError>;
+    /// `wav` is a complete 16-bit mono WAV file. `bound` limits this one
+    /// request.
+    fn transcribe_wav(
+        &self,
+        wav: &[u8],
+        bias: &str,
+        bound: std::time::Duration,
+    ) -> Result<String, EngineError>;
 }
 
 #[derive(Debug)]
@@ -90,6 +96,21 @@ impl fmt::Display for EngineError {
 }
 
 impl std::error::Error for EngineError {}
+
+impl EngineError {
+    /// Whether this failure is a request running out of its own bound. A
+    /// preview raises its next bound only for this failure, never for a
+    /// refused connection or a bad status.
+    pub(crate) fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            EngineError::Http(http::HttpError::Failed {
+                cause: crate::http_failure::Cause::TimedOut { .. },
+                ..
+            })
+        )
+    }
+}
 
 /// Whether a command's argument list asks this plugin for a model. One that does
 /// not brings its own, and demanding ours would refuse a working setup.
@@ -252,7 +273,7 @@ pub(crate) fn preview_engine(
                 .to_string(),
         );
     }
-    Ok(Some(std::sync::Arc::new(http::HttpEngine::preview(
+    Ok(Some(std::sync::Arc::new(http::HttpEngine::new(
         stt.url.clone(),
         stt.token.clone(),
         stt.http_model.clone(),
@@ -326,11 +347,13 @@ pub mod tests_support {
     }
 
     /// One preview request as a fake saw it: how many 16 kHz samples the WAV
-    /// carried and the prompt (the committed text).
+    /// carried, the prompt (the committed text), and the bound the poller
+    /// handed the request.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct PreviewCall {
         pub samples: usize,
         pub prompt: String,
+        pub bound: std::time::Duration,
     }
 
     /// The number of 16-bit samples in the WAV `audio::wav::encode` writes:
@@ -380,12 +403,18 @@ pub mod tests_support {
     }
 
     impl super::SamplesEngine for ScriptedSamples {
-        fn transcribe_wav(&self, wav: &[u8], bias: &str) -> Result<String, EngineError> {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: std::time::Duration,
+        ) -> Result<String, EngineError> {
             let samples = wav_data_samples(wav);
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(PreviewCall {
                     samples,
                     prompt: bias.to_string(),
+                    bound,
                 });
             }
             let at = self
@@ -426,11 +455,17 @@ pub mod tests_support {
     }
 
     impl super::SamplesEngine for BlockingSamples {
-        fn transcribe_wav(&self, wav: &[u8], bias: &str) -> Result<String, EngineError> {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: std::time::Duration,
+        ) -> Result<String, EngineError> {
             if let Ok(mut calls) = self.calls.lock() {
                 calls.push(PreviewCall {
                     samples: wav_data_samples(wav),
                     prompt: bias.to_string(),
+                    bound,
                 });
             }
             self.gate.enter();
@@ -661,6 +696,38 @@ mod tests {
             "{audio}".to_string()
         ]));
         assert!(resolve(&stt("command", &["prog", "{audio}"]), &nowhere()).is_ok());
+    }
+
+    #[test]
+    fn only_a_timeout_counts_as_a_preview_timeout() {
+        let failed = |cause| {
+            EngineError::Http(http::HttpError::Failed {
+                url: "http://h/v1".to_string(),
+                cause,
+            })
+        };
+        assert!(failed(crate::http_failure::Cause::TimedOut {
+            bound: std::time::Duration::from_secs(2),
+        })
+        .timed_out());
+        for cause in [
+            crate::http_failure::Cause::ConnectionRefused,
+            crate::http_failure::Cause::Answered {
+                status: 503,
+                explanation: "busy".to_string(),
+            },
+            crate::http_failure::Cause::Other {
+                detail: "dns error".to_string(),
+            },
+        ] {
+            assert!(!failed(cause).timed_out());
+        }
+        assert!(!EngineError::Http(http::HttpError::Unreadable {
+            url: "http://h/v1".to_string(),
+            detail: "no text".to_string(),
+        })
+        .timed_out());
+        assert!(!EngineError::Unknown("timeout".to_string()).timed_out());
     }
 
     #[test]
