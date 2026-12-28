@@ -14,12 +14,9 @@ use super::{Engine, EngineError};
 use crate::http_failure::{body_note, Cause};
 
 /// A bound turns a hang into a message rather than a leaked thread — the same
-/// reason `src/rewrite/http.rs`'s own `TIMEOUT` exists.
+/// reason `src/rewrite/http.rs`'s own `TIMEOUT` exists. Each piece of a split
+/// take gets this bound of its own; nothing bounds the pieces together.
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The `command` engine's 60-second bound, shared by the pieces of one take
-/// (`docs/design.md`, "Bounds on outward calls").
-const TAKE_BUDGET: Duration = Duration::from_secs(60);
 
 /// The fixed boundary string for the request's `multipart/form-data` body.
 const BOUNDARY: &str = "----herdr-voice-boundary";
@@ -29,11 +26,9 @@ pub struct HttpEngine {
     token: String,
     model: String,
     language: String,
-    /// The bound one request gets, kept so a timeout's message can name it.
-    /// `new` passes `TIMEOUT`; a test passes a shorter one.
+    /// The bound `transcribe` gives each request: a whole take or each piece
+    /// of a split one. `new` passes `TIMEOUT`; a test passes a shorter one.
     timeout: Duration,
-    /// The bound all the pieces of one split take share together.
-    budget: Duration,
 }
 
 impl HttpEngine {
@@ -54,13 +49,12 @@ impl HttpEngine {
             model,
             language,
             timeout,
-            budget: TAKE_BUDGET,
         }
     }
 
     /// Posts one WAV, header and all, to the endpoint and reads `text` out of
     /// the answer. `bound` limits this request; on a timeout the message names
-    /// `timeout` unless the take's budget is what limited the request.
+    /// it.
     fn post(&self, wav: &[u8], bias: &str, bound: Duration) -> Result<String, EngineError> {
         let body = build_body(wav, &self.model, &self.language, bias);
 
@@ -80,14 +74,9 @@ impl HttpEngine {
         }
 
         let response = request.send_bytes(&body).map_err(|e| {
-            let named = if bound == self.timeout {
-                self.timeout
-            } else {
-                self.budget
-            };
             EngineError::Http(HttpError::Failed {
                 url: self.url.clone(),
-                cause: Cause::from_ureq(e, named),
+                cause: Cause::from_ureq(e, bound),
             })
         })?;
 
@@ -97,10 +86,22 @@ impl HttpEngine {
             .into_reader()
             .read_to_string(&mut text)
             .map_err(|e| {
-                EngineError::Http(HttpError::Unreadable {
-                    url: self.url.clone(),
-                    detail: e.to_string(),
-                })
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    // The headers arrived but the body ran out the request's
+                    // bound: a timeout like any other.
+                    EngineError::Http(HttpError::Failed {
+                        url: self.url.clone(),
+                        cause: Cause::TimedOut { bound },
+                    })
+                } else {
+                    EngineError::Http(HttpError::Unreadable {
+                        url: self.url.clone(),
+                        detail: e.to_string(),
+                    })
+                }
             })?;
         let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             EngineError::Http(HttpError::Unreadable {
@@ -123,7 +124,8 @@ impl HttpEngine {
 pub enum HttpError {
     /// The request failed; `cause` says how (`src/http_failure.rs`).
     Failed { url: String, cause: Cause },
-    /// A 2xx response whose body does not parse as the expected JSON shape.
+    /// A 2xx response whose body could not be read or does not parse as the
+    /// expected JSON shape.
     Unreadable { url: String, detail: String },
     /// The take's own audio file could not be read, so no request was made.
     AudioUnreadable { path: String, detail: String },
@@ -220,22 +222,13 @@ impl Engine for HttpEngine {
         if pieces.len() == 1 {
             return self.post(&audio_bytes, bias, self.timeout);
         }
-        let started = std::time::Instant::now();
         let mut answers = Vec::with_capacity(pieces.len());
         for (range, posted) in pieces {
             if !posted {
                 continue;
             }
-            let left = self.budget.saturating_sub(started.elapsed());
-            let bound = self.timeout.min(left);
-            if bound.is_zero() {
-                return Err(EngineError::Http(HttpError::Failed {
-                    url: self.url.clone(),
-                    cause: Cause::TimedOut { bound: self.budget },
-                }));
-            }
             let wav = piece_wav(&samples[range], rate);
-            answers.push(self.post(&wav, bias, bound)?);
+            answers.push(self.post(&wav, bias, self.timeout)?);
         }
         Ok(answers
             .iter()
@@ -877,6 +870,7 @@ mod tests {
             "auto".to_string(),
         );
         assert_eq!(engine.timeout, TIMEOUT);
+        assert_eq!(TIMEOUT, Duration::from_secs(30));
         let message = Cause::TimedOut {
             bound: engine.timeout,
         }
@@ -1077,6 +1071,66 @@ mod tests {
         );
         let message = error.to_string();
         assert!(!message.ends_with("could not read: "), "got {message}");
+        handle.join().expect("server thread");
+    }
+
+    /// Accepts one connection, reads the request, writes `200 OK` headers and
+    /// the first byte of the JSON body at once, then waits `stall` before
+    /// sending the rest: a server that sends its headers in time and stalls
+    /// while the body is read.
+    fn headers_then_stall(stall: Duration) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/v1/audio/transcriptions");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request(&mut stream);
+            let body = r#"{"text":"late"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{{",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(stall);
+            let _ = stream.write_all(&body.as_bytes()[1..]);
+            let _ = stream.flush();
+        });
+        (url, handle)
+    }
+
+    /// A response whose headers arrive at once but whose body stalls past the
+    /// bound is a timeout naming the bound, not an unreadable body.
+    #[test]
+    fn a_timeout_while_the_body_is_read_is_a_timeout_naming_the_bound() {
+        let (url, handle) = headers_then_stall(Duration::from_millis(600));
+        let bound = Duration::from_millis(200);
+        let engine = HttpEngine::with_timeout(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+            bound,
+        );
+        let error = engine
+            .transcribe(&wav_path("a_timeout_while_the_body_is_read"), "")
+            .expect_err("must time out");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound: failed_bound },
+                    ..
+                }) if *failed_bound == bound
+            ),
+            "got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 200 milliseconds"),
+            "got {message}"
+        );
         handle.join().expect("server thread");
     }
 
@@ -1324,19 +1378,6 @@ mod tests {
         assert_eq!(lengths.iter().sum::<usize>(), 70 * SECOND);
     }
 
-    /// An engine handed short bounds so a budget test never waits out the
-    /// shipped 30 and 60 seconds.
-    fn engine_with_bounds(url: String, timeout: Duration, budget: Duration) -> HttpEngine {
-        HttpEngine {
-            url,
-            token: String::new(),
-            model: String::new(),
-            language: "auto".to_string(),
-            timeout,
-            budget,
-        }
-    }
-
     /// A 33 s take: tone for 27 s, then 6 s of silence, cut into 0-27.5 s and
     /// 27.5-33 s. Each `(from_ms, to_ms)` burst puts tone back into the
     /// silent piece.
@@ -1353,114 +1394,134 @@ mod tests {
         write_take(tag, &samples)
     }
 
-    /// The shipped engine's budget for all the pieces of one split take is
-    /// the `command` engine's 60 seconds, the term the `dictate` path's 105
-    /// second sum rests on; a timeout against it uses the existing wording.
+    /// Accepts one connection per entry in `delays`, reads each whole
+    /// request, answers a `Some(delay)` after waiting that long, and on
+    /// `None` waits for the client to give up and close instead of answering.
+    /// Returns the requests read.
+    fn respond_each_after(
+        delays: Vec<Option<Duration>>,
+        response_body: &'static str,
+    ) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/v1/audio/transcriptions");
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for delay in delays {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if std::time::Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => return requests,
+                    }
+                };
+                stream.set_nonblocking(false).expect("blocking stream");
+                requests.push(read_request(&mut stream));
+                match delay {
+                    Some(delay) => {
+                        std::thread::sleep(delay);
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{response_body}",
+                            response_body.len()
+                        );
+                        drop(stream.write_all(response.as_bytes()));
+                        drop(stream.flush());
+                    }
+                    None => {
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("read timeout");
+                        let mut chunk = [0u8; 64];
+                        while matches!(stream.read(&mut chunk), Ok(n) if n > 0) {}
+                    }
+                }
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    /// Four pieces, each answered in 150 ms with a 500 ms bound: no piece is
+    /// near its own bound, but the four together take 600 ms, more than one
+    /// bound. Nothing bounds the pieces together, so the whole take arrives.
     #[test]
-    fn the_shipped_engine_holds_the_sixty_second_take_budget() {
-        let engine = HttpEngine::new(
-            "http://h/v1".to_string(),
+    fn a_split_take_gives_each_piece_its_own_full_bound_with_no_total_budget() {
+        // Pauses at 12.0-13.0 s, 34.0-35.0 s and 52.0-53.0 s cut a 70 s take
+        // into four pieces.
+        let samples = tone_with_pauses(
+            70,
+            0.5,
+            &[(12_000, 13_000), (34_000, 35_000), (52_000, 53_000)],
+        );
+        let path = write_take("a_split_take_gives_each_piece_its_own_full_bound", &samples);
+        let (url, handle) = respond_many_after(
+            Duration::from_millis(150),
+            vec![
+                ("200 OK", r#"{"text":"a"}"#),
+                ("200 OK", r#"{"text":"b"}"#),
+                ("200 OK", r#"{"text":"c"}"#),
+                ("200 OK", r#"{"text":"d"}"#),
+            ],
+        );
+        let engine = HttpEngine::with_timeout(
+            url,
             String::new(),
             String::new(),
             "auto".to_string(),
+            Duration::from_millis(500),
         );
-        assert_eq!(TAKE_BUDGET, Duration::from_secs(60));
-        assert_eq!(engine.budget, TAKE_BUDGET);
-        let message = Cause::TimedOut {
-            bound: engine.budget,
-        }
-        .describe("http://h/v1");
-        assert!(message.contains("within 60 seconds"), "got {message}");
+        let text = engine.transcribe(&path, "").expect("text");
+        assert_eq!(text, "a b c d");
+        let requests = handle.join().expect("server thread");
+        assert_eq!(requests.len(), 4, "one request per piece");
     }
 
-    /// The pieces of one take share one budget: the first answer takes most
-    /// of it, the second is bounded by what is left and times out before its
-    /// slow server answers; the error names the whole budget, not the
-    /// per-request bound or the leftover.
+    /// The first piece is answered in time; the second needs longer than its
+    /// bound, so the take fails naming the address and that bound (500 ms),
+    /// not an aggregate budget.
     #[test]
-    fn a_take_whose_pieces_outlast_its_budget_fails_naming_the_budget() {
-        let samples = tone_with_pauses(70, 0.5, &[]);
-        let path = write_take("a_take_whose_pieces_outlast_its_budget", &samples);
-        let timeout = Duration::from_secs(2);
-        let budget = Duration::from_millis(600);
-        let (url, handle) = respond_many_after(
-            Duration::from_millis(400),
-            vec![("200 OK", r#"{"text":"a"}"#), ("200 OK", r#"{"text":"b"}"#)],
+    fn a_later_piece_that_needs_longer_than_its_bound_fails_naming_that_bound() {
+        let samples = tone_with_pauses(
+            70,
+            0.5,
+            &[(12_000, 13_000), (34_000, 35_000), (52_000, 53_000)],
         );
-        let engine = engine_with_bounds(url.clone(), timeout, budget);
+        let path = write_take("a_later_piece_that_needs_longer_than_its_bound", &samples);
+        let (url, handle) = respond_each_after(
+            vec![Some(Duration::from_millis(150)), None],
+            r#"{"text":"a"}"#,
+        );
+        let bound = Duration::from_millis(500);
+        let engine = HttpEngine::with_timeout(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+            bound,
+        );
         let error = engine.transcribe(&path, "").expect_err("must fail");
         assert!(
             matches!(
                 &error,
                 EngineError::Http(HttpError::Failed {
-                    cause: Cause::TimedOut { bound },
+                    cause: Cause::TimedOut { bound: failed_bound },
                     ..
-                }) if *bound == budget
+                }) if *failed_bound == bound
             ),
             "got {error:?}"
         );
         let message = error.to_string();
         assert!(message.contains(&url), "got {message}");
         assert!(
-            message.contains("did not reply within 600 milliseconds"),
+            message.contains("did not reply within 500 milliseconds"),
             "got {message}"
         );
         let requests = handle.join().expect("server thread");
-        assert_eq!(requests.len(), 2, "the second piece's request was read");
-    }
-
-    /// With no budget left, no piece is posted at all and the take fails
-    /// with the timeout naming the budget; the closed port would answer any
-    /// request with a refusal instead.
-    #[test]
-    fn a_spent_budget_posts_nothing() {
-        let samples = tone_with_pauses(70, 0.5, &[]);
-        let path = write_take("a_spent_budget_posts_nothing", &samples);
-        let (url, handle) = respond_many(vec![]);
-        handle.join().expect("server thread");
-        let budget = Duration::ZERO;
-        let engine = engine_with_bounds(url.clone(), Duration::from_secs(2), budget);
-        let error = engine.transcribe(&path, "").expect_err("must fail");
-        assert!(
-            matches!(
-                &error,
-                EngineError::Http(HttpError::Failed {
-                    cause: Cause::TimedOut { bound },
-                    ..
-                }) if *bound == budget
-            ),
-            "got {error:?}"
-        );
-        let message = error.to_string();
-        assert!(message.contains(&url), "got {message}");
-        assert!(
-            message.contains("did not reply within 0 seconds"),
-            "got {message}"
-        );
-    }
-
-    /// A take posted whole keeps its own bound, not the take budget: with a
-    /// short request bound and a longer budget, the timeout names the
-    /// request's bound.
-    #[test]
-    fn a_whole_take_keeps_its_own_bound() {
-        let samples = tone_with_pauses(28, 0.5, &[]);
-        let path = write_take("a_whole_take_keeps_its_own_bound", &samples);
-        let (url, handle) = never_answers();
-        let engine = engine_with_bounds(
-            url.clone(),
-            Duration::from_millis(200),
-            Duration::from_secs(2),
-        );
-        let error = engine.transcribe(&path, "").expect_err("must fail");
-        let message = error.to_string();
-        assert!(message.contains(&url), "got {message}");
-        assert!(
-            message.contains("did not reply within 200 milliseconds"),
-            "got {message}"
-        );
-        assert!(message.contains("wait and try again"), "got {message}");
-        handle.join().expect("server thread");
+        assert_eq!(requests.len(), 2, "the slow piece's request was read");
     }
 
     /// A piece of a split take is posted only with at least 100 ms of frames
