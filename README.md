@@ -103,6 +103,7 @@ without installing anything. That engine is slower â€” see `docs/evidence.md` â€
 and needs nothing on the machine but this plugin.
 
 With `[stt] engine = "http"`, a recording over 28 seconds is cut at its pauses and sent in pieces.
+`[stt] whole_takes = true` sends it as one request, for a server that splits long audio itself.
 
 ## Building it
 
