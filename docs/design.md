@@ -163,7 +163,7 @@ Three interchangeable engines:
   rather than a confusing one later.
 - `http` — any Whisper-compatible endpoint, cloud or a local server.
 
-With `http`, a take longer than 28 seconds is cut at its pauses, and each piece is its own request with the same prompt. A Whisper server reads audio in windows of 30 seconds, cuts them blindly, and prompts each window with its own earlier text: it loses words at the cuts, and one stumble becomes a phrase repeated in place of what was said (`docs/evidence.md`, "Long takes split at pauses"). Each cut falls in the middle of the longest pause between 10 and 28 seconds after the last one, and the last piece is never under 5 seconds, because Whisper invents a phrase for a sliver of near-silence. A stretch with no pause of 200 ms is cut at its quietest moment, which can clip a word. A piece with less than 100 ms of sound in it is not sent, because Whisper answers silence with invented words. The answers are joined with a space, so a sentence that crosses a cut can gain a full stop or a capital there. When one piece fails, the whole take fails, because text with a hole in it looks complete.
+With `http`, a take longer than 28 seconds is cut at its pauses, and each piece is its own request with the same prompt. A Whisper server reads audio in windows of 30 seconds, cuts them blindly, and prompts each window with its own earlier text: it loses words at the cuts, and one stumble becomes a phrase repeated in place of what was said (`docs/evidence.md`, "Long takes split at pauses"). Each cut falls in the middle of the longest pause between 10 and 28 seconds after the last one, and the last piece is never under 5 seconds, because Whisper invents a phrase for a sliver of near-silence. A stretch with no pause of 200 ms is cut at its quietest moment, which can clip a word. A piece with less than 100 ms of sound in it is not sent, because Whisper answers silence with invented words. The answers are joined with a space, so a sentence that crosses a cut can gain a full stop or a capital there. When one piece fails, the whole take fails, because text with a hole in it looks complete. With `[stt] whole_takes = true` the recording is sent as it was recorded, whatever its length, in one request, so no cut can put a full stop into a sentence; the request's bound is 30 seconds for each started 28 seconds of the recording ("Bounds on outward calls").
 
 The model name and the spoken language are configuration, not code.
 
@@ -231,16 +231,16 @@ becomes a message and not a thread that never returns.
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
 | `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
-| the `http` transcription request | 30 seconds for each piece of a take, and none for all of them together: a slow server costs time, not the take | The take is reported as failed, naming the address and the bound; the take is kept |
+| the `http` transcription request | 30 seconds for each piece of a take, and none for all of them together: a slow server costs time, not the take; with `[stt] whole_takes = true`, one request bounded at 30 seconds for each started 28 seconds of the recording (a 60-second recording: 90 seconds) | The take is reported as failed, naming the address and the bound; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered unrewritten and the failure is told once |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
-inside the client's 10-minute wait, and their bounds add to 105 seconds, so the
+inside the client's 15-minute wait, and their bounds add to 105 seconds, so the
 message that arrives names the program and not the daemon. With herdr wedged as well,
 each failure also raises a toast through it, bounded at 10 seconds, and the worst case
 is 125 seconds. On a hold there is no
 client waiting; the watcher is back within the same sum and the report is the
-journal line. These sums take the transcription as one request of 30 seconds or a command of 60. Each further piece of a long `http` take adds up to 30 seconds, so a take of many pieces on a server that is near the bound for each can outlast the client's wait: the client's report then comes first, and the take still finishes and is journaled. The toast of a delivery failure goes through the same herdr and has its
+journal line. These sums take the transcription as one request of 30 seconds or a command of 60. Each further piece of a long `http` take adds up to 30 seconds, so a take of many pieces on a server that is near the bound for each can outlast the client's wait: the client's report then comes first, and the take still finishes and is journaled. With `[stt] whole_takes = true` the transcription is one request bounded at 30 seconds for each started 28 seconds of the recording: a ten-minute take, the longest the person makes, gets 660 seconds instead of 30, which makes the sum 705 seconds, or 725 with the toasts, inside the client's 15-minute wait; a longer take on a server that is near the bound for each can outlast it, as a split take of many pieces can. The toast of a delivery failure goes through the same herdr and has its
 own 10-second bound, so when herdr is the program that wedged, the journal line is
 the report to rely on and the toast is best effort.
 
@@ -432,6 +432,7 @@ engine = "command"        # command | candle | http
 model  = "large-v3-turbo"
 language = "auto"
 command_timeout_seconds = 60   # stop a command transcriber after this long
+whole_takes = false            # send the whole recording as one request, whatever its length
 
 [rewrite]
 engine = "agent"          # agent | http | command | off
@@ -473,6 +474,11 @@ take is reported as failed, naming the program, the bound and this key. A value
 under 1 is raised to 1. It is a key because a slower transcriber on a long take is a
 legitimate reason to wait longer; the other bounds in the table under "Bounds on
 outward calls" are not keys.
+
+`[stt] whole_takes` is read only by `engine = "http"` and defaults to `false`. With
+`true` the recording is sent as it was recorded, whatever its length, in one request
+with the request's bound of 30 seconds for each started 28 seconds of the recording
+("Bounds on outward calls").
 
 `blink_ms` is raised to 100 ms when a configuration file asks for less. Every
 tick runs up to three herdr subprocesses — a listing, a rename and a token — so
