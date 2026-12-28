@@ -231,17 +231,16 @@ becomes a message and not a thread that never returns.
 | `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
 | `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
-| the `http` transcription request | 30 seconds each, and 60 seconds for all the pieces of one take | The take is reported as failed, naming the address and the bound; the take is kept |
+| the `http` transcription request | 30 seconds for each piece of a take, and none for all of them together: a slow server costs time, not the take | The take is reported as failed, naming the address and the bound; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered unrewritten and the failure is told once |
 
 On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
-inside the client's 120-second wait, and their bounds add to 105 seconds, so the
+inside the client's 10-minute wait, and their bounds add to 105 seconds, so the
 message that arrives names the program and not the daemon. With herdr wedged as well,
 each failure also raises a toast through it, bounded at 10 seconds, and the worst case
-is 125 seconds: the client's report can then come first, and the take still finishes
-and is journaled. On a hold there is no
+is 125 seconds. On a hold there is no
 client waiting; the watcher is back within the same sum and the report is the
-journal line. The toast of a delivery failure goes through the same herdr and has its
+journal line. These sums take the transcription as one request of 30 seconds or a command of 60. Each further piece of a long `http` take adds up to 30 seconds, so a take of many pieces on a server that is near the bound for each can outlast the client's wait: the client's report then comes first, and the take still finishes and is journaled. The toast of a delivery failure goes through the same herdr and has its
 own 10-second bound, so when herdr is the program that wedged, the journal line is
 the report to rely on and the toast is best effort.
 
