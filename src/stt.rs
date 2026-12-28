@@ -12,6 +12,7 @@ pub mod command;
 pub mod fetch;
 pub mod http;
 pub mod model;
+mod split;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -204,12 +205,15 @@ pub fn resolve_with(
             command::CommandEngine::new(stt.command.clone(), model, stt.language.clone())
                 .with_bound(std::time::Duration::from_secs(stt.command_timeout_seconds)),
         )),
-        Ready::Http => Ok(Box::new(http::HttpEngine::new(
-            stt.url.clone(),
-            stt.token.clone(),
-            stt.http_model.clone(),
-            stt.language.clone(),
-        ))),
+        Ready::Http => Ok(Box::new(
+            http::HttpEngine::new(
+                stt.url.clone(),
+                stt.token.clone(),
+                stt.http_model.clone(),
+                stt.language.clone(),
+            )
+            .with_whole_takes(stt.whole_takes),
+        )),
         Ready::Candle { device, model } => Ok(Box::new(candle::CandleEngine::new(
             &model,
             &stt.language,

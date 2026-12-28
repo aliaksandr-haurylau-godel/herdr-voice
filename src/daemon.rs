@@ -3467,6 +3467,8 @@ mod tests {
             vec!["init", "-q"],
             vec!["config", "user.email", "test@example.invalid"],
             vec!["config", "user.name", "Test"],
+            // A machine-wide `core.hooksPath` would run its hooks on this commit.
+            vec!["config", "core.hooksPath", ".git/hooks"],
         ] {
             let status = std::process::Command::new("git")
                 .current_dir(dir)
@@ -6076,8 +6078,9 @@ mod tests {
     fn each_section_that_differs_alone_is_the_one_named() {
         let running = crate::config::Config::default();
         type Change = fn(&mut crate::config::Config);
-        let cases: [(&str, Change); 7] = [
+        let cases: [(&str, Change); 8] = [
             ("stt", |c| c.stt.language = "ru".to_string()),
+            ("stt", |c| c.stt.whole_takes = !c.stt.whole_takes),
             ("rewrite", |c| c.rewrite.agent = "other".to_string()),
             ("ui", |c| c.ui.toasts = !c.ui.toasts),
             ("delivery", |c| c.delivery.submit = !c.delivery.submit),

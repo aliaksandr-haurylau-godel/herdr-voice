@@ -77,6 +77,10 @@ pub struct Stt {
     /// wait for: it exists so a program that hangs becomes a message. Read through
     /// `load`, which raises anything under `MIN_COMMAND_TIMEOUT_SECONDS` to it.
     pub command_timeout_seconds: u64,
+    /// Whether `engine = "http"` sends a take as it was recorded, whatever its
+    /// length, in one request instead of cutting it at pauses every 28 seconds.
+    /// Off by default: a Whisper server needs the cuts.
+    pub whole_takes: bool,
 }
 
 impl Stt {
@@ -128,9 +132,10 @@ impl Default for Stt {
             http_model: String::new(),
             // Sixty seconds is about thirty-six times the 1.65 seconds a
             // 70-second take needed (`docs/evidence.md`), and under the client's
-            // two-minute wait for `dictate`, so a timeout is reported by name
-            // rather than as a daemon that did not answer.
+            // fifteen-minute wait for `dictate`, so a timeout is reported by
+            // name rather than as a daemon that did not answer.
             command_timeout_seconds: 60,
+            whole_takes: false,
         }
     }
 }
@@ -526,6 +531,39 @@ mod tests {
             "got {:?}",
             loaded.source
         );
+    }
+
+    #[test]
+    fn whole_takes_is_off_by_default_and_a_file_without_it_loads_as_before() {
+        assert!(!Stt::default().whole_takes);
+        let directory = scratch("whole-takes-absent");
+        std::fs::write(
+            directory.join("config.toml"),
+            "[stt]\nengine = \"http\"\nurl = \"http://h/v1\"\n",
+        )
+        .unwrap();
+        let loaded = load(Some(&directory));
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
+        assert_eq!(loaded.config.stt.engine, "http");
+        assert_eq!(loaded.config.stt.url, "http://h/v1");
+        assert!(!loaded.config.stt.whole_takes);
+    }
+
+    #[test]
+    fn whole_takes_is_read_from_the_file() {
+        let directory = scratch("whole-takes-on");
+        std::fs::write(directory.join("config.toml"), "[stt]\nwhole_takes = true\n").unwrap();
+        let loaded = load(Some(&directory));
+        assert!(
+            matches!(loaded.source, Source::File(_)),
+            "got {:?}",
+            loaded.source
+        );
+        assert!(loaded.config.stt.whole_takes);
     }
 
     #[test]

@@ -792,6 +792,38 @@ mod tests {
     }
 
     #[test]
+    fn the_whole_takes_key_is_written_by_the_popup_and_kept_by_the_next_edit() {
+        let mut world = FakeWorld::new("whole-takes", "[stt]\nengine = \"http\"\n");
+        world.reached = applied(&[], &["stt"]);
+        let typed = format!(
+            "{}\n{}\ntrue\n\n{}\n{}\nru\n\n\n",
+            s("stt"),
+            k("stt", "whole_takes"),
+            s("stt"),
+            k("stt", "language"),
+        );
+        let (code, said) = drive(&mut world, &typed);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(
+            world.saved,
+            vec![
+                "[stt] whole_takes = true".to_string(),
+                "[stt] language = \"ru\"".to_string(),
+            ]
+        );
+        assert!(world.file().contains("[stt]\nengine = \"http\"\n"));
+        assert!(
+            world.file().contains("whole_takes = true"),
+            "{}",
+            world.file()
+        );
+        assert!(said.contains("needs a restart of herdr"), "{said}");
+        let loaded = crate::config::load(Some(&world.dir));
+        assert!(loaded.config.stt.whole_takes, "{:?}", loaded.source);
+        assert_eq!(loaded.config.stt.language, "ru");
+    }
+
+    #[test]
     fn a_number_is_changed_in_place_as_a_number() {
         let mut world = FakeWorld::new("scalar-int", "");
         let typed = format!("{}\n{}\n250\n\n\n", s("ui"), k("ui", "blink_ms"));

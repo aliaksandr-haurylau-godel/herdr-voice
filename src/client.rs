@@ -16,11 +16,15 @@ use crate::transport::{self, Address};
 /// the failure this bound exists to prevent.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How long it waits for a command whose answer waits on real work. Transcribing a
-/// two-second take measured two seconds (`docs/evidence.md`), so the short bound
-/// would report a take that worked as a daemon that never answered — a failure
-/// landing squarely on the successful case.
-pub const WORKING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long it waits for a command whose answer waits on real work. A long take
+/// on a busy server sends each piece separately and can spend minutes in
+/// recognition: five minutes of speech at 9 seconds for each 20 seconds takes
+/// 135 seconds, so the old 2-minute wait reported a take that worked as a daemon
+/// that never answered. With `[stt] whole_takes = true` a ten-minute take, the
+/// longest the person makes, is one request bounded at 660 seconds, and the
+/// other bounds on the `dictate` path add at most 65, so the wait is fifteen
+/// minutes.
+pub const WORKING_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// How long a popup waits for the answer to a reload. The daemon answers it after
 /// the order already in the recorder's queue, and opening a Bluetooth headset can
@@ -247,8 +251,25 @@ mod tests {
     #[test]
     fn the_short_bound_stays_short_and_the_long_one_is_still_bounded() {
         assert!(REPLY_TIMEOUT <= Duration::from_secs(5));
-        assert!(WORKING_TIMEOUT <= Duration::from_secs(300));
+        assert_eq!(WORKING_TIMEOUT, Duration::from_secs(900));
         assert!(WORKING_TIMEOUT > REPLY_TIMEOUT);
+    }
+
+    #[test]
+    fn the_long_bound_covers_a_ten_minute_whole_take_and_the_other_bounds() {
+        // 30 seconds for each started 28 seconds of the recording: a ten-minute
+        // take is 22 starts, 660 seconds. The other bounds on the `dictate`
+        // path add at most 65 seconds (`docs/design.md`, "Bounds on outward
+        // calls"), 725 in all.
+        let whole_take = Duration::from_secs(30 * 600u64.div_ceil(28));
+        assert_eq!(whole_take, Duration::from_secs(660));
+        let other = Duration::from_secs(65);
+        assert!(
+            WORKING_TIMEOUT > whole_take + other,
+            "the client gives up at {WORKING_TIMEOUT:?}, before a ten-minute whole take's bound \
+             plus the other bounds ({:?})",
+            whole_take + other
+        );
     }
 
     #[test]
@@ -269,7 +290,7 @@ mod tests {
     fn the_message_names_the_bound_that_was_actually_used() {
         let outcome = outcome(Err(ClientError::Timeout(WORKING_TIMEOUT)));
         let message = outcome.message.expect("a message");
-        assert!(message.contains("120 seconds"), "got {message:?}");
+        assert!(message.contains("900 seconds"), "got {message:?}");
     }
 
     #[test]
