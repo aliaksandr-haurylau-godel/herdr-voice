@@ -222,7 +222,43 @@ gives silence: it is delivered as usual, its recording is kept, and the reply, t
 journal and, with `[ui] toasts` on, a toast say that it is probably not speech
 and where the recording is.
 
-With preview on, the display text is typed into the hold's pinned pane as it changes: each update is compared with the last display text that reached the pane by common grapheme prefix, and only the graphemes that differ are erased with a single `herdr pane send-keys <pane> ...` call carrying one `backspace` argument per erased grapheme cluster, and only the new suffix is typed with `herdr pane send-text <pane> <suffix>`; unchanged text sends nothing, and a last word the new text extends is erased and typed again whole. The text sent carries no carriage return, newline or tab, and no key other than `backspace` is ever sent. Before the final text is inserted or submitted, a live take's own preview is erased with one `send-keys` naming the graphemes of the last display text that reached the pane; a failed preview call during a live take is journaled once per take and the take goes on, and only calls that succeeded count toward the erase. Preview sessions are tracked per pane, so a preview kept after a failed take stays tracked across a take in another pane. Before a kept preview is erased or replaced — by `cancel`, by a dictate into that pane, or by a new hold in the same pane on its first display update (and before its final erase when it never updated the preview) — the daemon reads the pane's recent text with `herdr pane read <pane> --source recent --lines 80 --format text` (bounded at 5 seconds) and erases or replaces only the part of the sent preview the box still ends with: the whole tracked count when the box still ends with the sent text, only the matched prefix's graphemes when the person deleted the rest by hand, and nothing when the box changed otherwise (typed after, cleared, replaced) or when the read fails or exceeds its bound, with one journal line saying the preview was left in place. `cancel` erases every tracked preview and makes no other herdr call; a session whose box read or erase fails stays tracked so a later cancel retries. A failed erase of a kept preview on `cancel` or before a delivery that follows it is journaled for that action with the next step, instead of the "the take continues" line a live take's failed preview call gets. When the final transcription fails the preview stays in the box, and the journal line and, with `[ui] toasts` on, the toast say it was kept and how to clear it (press cancel). A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
+With preview on, the display text is typed into the hold's pinned pane as it changes. An update sends only the difference: the graphemes behind the common beginning of the old and the new text are erased, and the new ones are typed with `herdr pane send-text <pane> <text>`. Unchanged text sends nothing, and a last word the new text extends is erased and typed again whole. The preview types no carriage return, newline or tab. A failed call is journaled once per take and the take goes on; only what herdr accepted counts as standing in the box.
+
+The person can type into the same box, so the daemon looks at it before every erase, and one rule decides: a preview that stands whole right in front of the cursor is erased, by exactly the characters that stand there; everything else is left alone. It reads the pane's bottom screen with `herdr pane read <pane> --source detection --format text`: `recent` lines beyond the screen would make herdr scroll an idle agent up and down in front of the person. The box is what stands between the last two frame lines, when its first line starts with the prompt `❯` and everything under the lower frame line is indented; a shell that printed a line of `─` has none.
+
+The cursor is found with a marker: one character that stands neither in the box nor in the preview. herdr's queue keeps its order, so once the box shows it (read every 50 ms, at most 30 seconds), everything sent earlier has arrived, and what stands ahead of the marker stands ahead of the cursor. The first characters of a take's preview wait for such a marker, which shows the text on either side; the call that types them takes the marker off. So a preview goes into the middle of a sentence as well as behind it.
+
+The comparison (`src/delivery/input_box.rs`) goes by the characters that are no whitespace, composed and decomposed letters alike, because the box hides spaces at the end of a line and the person may add or drop one. The count goes by what stands there: inside a line the spaces that show, at a line break the whitespace the preview has at that place. Where a break may cut a word longer than a line, none is counted.
+
+| In front of the marker | The live preview before the final text | A preview kept from an earlier take, before a take's text or a new hold's first update | `cancel` of a kept preview |
+|---|---|---|---|
+| the whole preview; in a box that has scrolled, the end of the text ahead and the preview, at one place only | erased and checked, then the final text is typed | erased, then the new text is typed | erased |
+| behind the text ahead, the first 24 characters or half of the preview, in a box that has not scrolled | the same | as the next row: the person has corrected it | as the next row |
+| anything else with 24 characters in a row of the preview, or all of a shorter one as whole words, and any other box that has scrolled | the final text is not typed: `the input box changed during dictation` | the same, and the new text goes behind what is there | the same |
+| nothing of the preview | the final text is typed | the new text is typed | nothing to erase |
+| no box: the read failed, or the pane shows none | erased by the count of graphemes sent, then the final text is typed; a preview that had stopped: not typed, as above | left alone with a journal line; it stays tracked, except that a new hold's first update forgets it | left alone, stays tracked |
+
+One erase takes what stands there and the marker with it. When nothing is erased, the marker alone comes off. A marker the person typed behind stays where it is, and one that does not show in time, or a read that fails meanwhile, ends the erase as failed: nothing is sent, because nobody knows what stands in front of the cursor.
+
+An update in the middle of a take types no marker. It reads the box every 100 ms until it shows the text ahead, the preview and the text behind, and erases and types the difference; from then on the preview is tracked with the spaces it stands there with. Spaces typed at the box's end do not show, so the next look also allows for up to eight of them. After 1 second, or when a read fails after one that did not match, nothing is sent and the preview stops for this take. The end of the take then looks with the marker.
+
+Backspaces are sent as U+007F characters, up to 256 in one `send-text` call. herdr queues the text of a call as one entry, so it takes a batch whole or refuses it whole, and the daemon knows what it still has to erase. A batch refused because the pane's queue is full is tried again every 100 ms until 5 seconds have passed since the erase began or since the last accepted batch. Any other failure ends the erase. After a call that timed out, herdr may have taken it or not: the next look tries both.
+
+What stands in the box because of the preview stays tracked until it is gone: the preview, the spaces behind it and every marker. So a `cancel` after a failed erase finds and clears all of it.
+
+An accepted backspace is not yet worked off. Before a final text the box is read until it no longer shows the preview, for 60 seconds at most, and then a second marker behind the backspaces shows that all of them are done. When the whole preview or 24 characters of its beginning still stand there, the box ignored them and the erase has failed. Anything less is the person's, who may type meanwhile, or a letter left over by a space that could not be seen: the final text goes behind it. The second marker comes off right before the final text. It is typed only once the preview looks gone, because words typed behind it would keep it in the box. For `cancel` and a new hold's first update the daemon waits only until the box loses the first marker, for 5 seconds.
+
+A pane keeps one deliverer with one lock for as long as the daemon runs, held from the look to the last call that follows from it, the final text included. A new hold, `cancel` and a delivery in the same pane wait for each other there, and no other lock of the daemon is held meanwhile.
+
+After a failed erase the final text is not typed, because it would land in the middle of the preview: the reason is `the live preview could not be erased`, the preview stays tracked, and the toast says that `cancel` clears it. A final text that is not typed is a failed delivery like any other: the `delivery failed` journal line, a reply with the text, the toast, the take kept, and nothing submitted.
+
+An inserted final text over 700 characters goes into a framed box in pieces of at most 256 graphemes, each sent once the box shows the one before, because Claude Code folds more than about 800 characters that arrive at once into `[Pasted text]`. When a piece does not show within 5 seconds, or the pane shows no box any more, the rest goes in one call. With `[delivery] submit = true` the text always goes in one call.
+
+When a take fails before its delivery, the preview stays in the box, and the journal line and, with `[ui] toasts` on, the toast say that it was kept and that `cancel` clears it. A preview that had stopped gets the plain failure message, because `cancel` leaves that box alone. Previews are tracked per pane, so a kept one stays tracked across a take in another pane.
+
+`cancel` goes through every tracked preview, by the columns above. One whose erase fails stays tracked for the next `cancel`, and one that a newer hold took over is left to that hold.
+
+A take with no preview in its pane makes none of these calls, except the reads between the pieces of a long text. A hold shorter than `min_hold_ms` never writes into the box, never reads it for a kept preview and never erases.
 
 ### Preview
 
@@ -234,35 +270,13 @@ engine runs the take exactly as without the key. When preview is switched on
 with another engine, or with an empty `[stt] url`, the daemon says so once at
 start and runs the take without a preview.
 
-A poller thread of its own serves one hold, started when the hold goes live.
-`end_take` asks it to stop before stopping the recorder, so the take ends where
-the key came up and not where a slow preview request returned, and joins its
-thread after the recorder has stopped and before the take is transcribed. It
-waits `poll_ms` between requests and sends nothing until its window holds a
-second of audio. The window starts at the take's beginning, or after a commit at
-the moment of that commit minus `overlap_ms`. One request carries the audio from
-the window's start to the live edge, capped at `tail_ms + overlap_ms` back from
-the live edge: while the uncommitted audio after the last commit fits in
-`tail_ms`, that is the overlap before the commit plus the uncommitted audio;
-past `tail_ms` the cap cuts the overlap shorter, and once the uncommitted audio
-reaches `tail_ms + overlap_ms`, no overlap is left in the request. It copies the
-window's samples out of the recorder's buffer under the buffer's lock and
-encodes a 16 kHz mono WAV in memory after releasing it, so the callback that
-delivers audio never waits on a request. The request's prompt is the committed
-text.
+A poller thread of its own serves one hold, started when the hold goes live. `end_take` asks it to stop before stopping the recorder, so the take ends where the key came up and not where a slow preview request returned, and joins its thread after the recorder has stopped and before the take is transcribed. It waits `poll_ms` between requests and sends nothing until its window holds a second of audio. It copies the window's samples out of the recorder's buffer under the buffer's lock and encodes a 16 kHz mono WAV in memory after releasing it, so the callback that delivers audio never waits on a request. The request's prompt is the committed text.
 
-The answer is one line: control characters and newlines become single spaces,
-whitespace runs collapse and the ends are trimmed. Its words that repeat the end
-of the committed text are removed, compared without sentence punctuation, quote
-marks, brackets or case, because the window begins `overlap_ms` before the last
-commit and the engine hears those words again. The display text is the committed
-text followed by what is left of the partial. When the longest prefix of the partial ending in
-a sentence terminator — a `.`, `?` or `!` followed by whitespace, the end, or a
-closing quote or bracket, which the prefix includes — is the same in two
-consecutive partials, that prefix is appended to the committed text — which only
-ever grows at its end — and the window moves forward; the committed text is what
-the next request is prompted with. One request is in flight at a time, and an
-answer slower than `poll_ms` skips the ticks it overran.
+The window reaches from its start to the live edge. It starts at the take's beginning, and after a commit `overlap_ms` before the end of the audio the committed words came from. An answer carries no times, so that end is estimated: the words it left open, as a share of all its words, times the length of the audio it was given for, is how far it lies before the live edge. One request carries at most `tail_ms + overlap_ms`. When the window has grown past that, the words the last answer left open are committed first and the window moves up behind them, because the audio cut off its front would take their words out of the preview. So speech without a sentence end, a late answer or a failed request costs no word while the last answer is at most `tail_ms` of audio old.
+
+The answer is one line: control characters and newlines become single spaces, whitespace runs collapse and the ends are trimmed. Then it loses its ellipses, three or more dots or U+2026, because a recognizer writes one at every pause and it ends no sentence. A space takes the place of one, a mark behind it moves up to the word (`wait...?` shows as `wait?`), and quotation marks or brackets with nothing else between them go too. The final transcript keeps its ellipses.
+
+The words of the answer that repeat the end of the committed text are removed, compared without sentence punctuation, quote marks, brackets or case, because the window begins before the end of that text's audio and the engine hears those words again. The display text is the committed text followed by what is left of the partial. When the longest prefix of the partial ending in a sentence terminator — a `.`, `?` or `!` followed by whitespace, the end, or a closing quote or bracket, which the prefix includes — is the same in two consecutive partials, that prefix is appended to the committed text, which only ever grows at its end. One request is in flight at a time, and an answer slower than `poll_ms` skips the ticks it overran.
 
 A request that fails or exceeds its bound leaves the display on its last text
 and the take goes on; the failure is written to the journal once per take.
@@ -278,28 +292,41 @@ becomes a message and not a thread that never returns.
 
 | Call | Bound | What the person gets after it |
 |---|---|---|
-| `herdr pane send-text`, `agent prompt`, `notification show` | 10 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
-| `herdr pane read`, before recognition, and when verifying a kept preview (erase, dictate, or a new hold's first update) | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line. A kept preview whose read fails is left in place and one journal line says so |
+| `herdr pane send-text` with the final text, `agent prompt`, `notification show` | 10 seconds; a piece of a long text that the pane's full queue refuses is tried again for 5 seconds | The `delivery failed` journal line and a reply naming herdr; the take is kept |
+| `herdr pane read`, before recognition | 5 seconds | The take goes on with file names alone; the failure is in the bias journal line |
+| `herdr pane read`, for a look at the input box | 5 seconds | The pane counts as one without a box (section 4, "Delivery") |
 | the transcriber command | 60 seconds, `[stt] command_timeout_seconds` | The take is reported as failed, naming the program, the bound and the key; the take is kept |
 | the rewrite command | 30 seconds | The transcript is delivered without the engine's rewrite (through the sentence-case pass when `[rewrite] sentence_case` is on) and the failure is told once |
 | the preview request, while a hold records | 2 seconds; 16 seconds for the rest of the take once one timed out, so a slow server gets to answer | The display keeps its last text and the take goes on; the first failure is in the journal once per take |
-| `herdr pane send-keys`, the preview's backspaces and the final erase included, and `pane send-text` while a hold previews | 10 seconds each | The failed live preview call is journaled once per take and the take goes on; a kept preview's erase failure is journaled for the action with the next step; the box keeps what the calls that succeeded sent, and the final erase removes only that |
+| `herdr pane send-text` with the preview's text, its backspaces or the marker | 10 seconds; backspaces and the marker, when the pane's full queue refuses them, are tried again for 5 seconds | During the take, one journal line per take, and the take goes on. Before the final text, the text is not typed and the delivery fails. On `cancel`, a journal line, and the preview stays tracked |
+| a marker showing in the box | 30 seconds | The erase has failed, as in the row above; at a take's start the preview types nothing and the next update tries again |
+| the preview leaving the box after an erase | 60 seconds before a final text, 5 seconds otherwise | The erase has failed |
 
-On the `dictate` path the pane read, transcription, rewrite and delivery run in turn
-inside the client's 120-second wait, and their bounds add to 105 seconds, so the
-message that arrives names the program and not the daemon. With herdr wedged as well,
-each failure also raises a toast through it, bounded at 10 seconds, and the worst case
-is 125 seconds: the client's report can then come first, and the take still finishes
-and is journaled. When the target pane holds a kept preview, the take first reads the
-pane (bounded at 5 seconds) and erases what still matches with one `herdr pane
-send-keys` call bounded at 10 seconds, so the sum is 120 seconds and the worst case
-140 seconds — past the client's 120-second wait. On a hold there is no
-client waiting; the watcher is back within the same sum and the report is the
-journal line. With preview on, the hold's end also waits for an in-flight preview
-request to stop, bounded at 2 seconds, or at 16 once a preview timed out, waits for an in-flight preview update to finish — at most a box verification read of 5 seconds and a `send-keys` and a `send-text` call of 10 seconds each — and then erases the preview with one more 10-second call before delivery, so its worst case is 140 seconds, or 154 once a preview timed out. A new hold in a pane that still holds a kept preview reads that pane once, bounded at 5 seconds, on the poller's first update past the `min_hold_ms` gate; a hold that ends without ever updating the preview verifies the kept preview the same way before its final erase. The toast
-of a delivery failure goes through the same herdr and has its
-own 10-second bound, so when herdr is the program that wedged, the journal line is
-the report to rely on and the toast is best effort.
+On the `dictate` path the pane read, transcription, rewrite and delivery run in turn inside the client's 120-second wait, so the message that arrives names the program and not the daemon. With a herdr that does not answer at all, the bounds add up to these seconds:
+
+| Take | Sum | With two toasts of 10 |
+|---|---|---|
+| no preview in the pane | read 5 + transcription 60 + rewrite 30 + text 10 = 105 | 125 |
+| `dictate` into a pane with a kept preview | read 5 + transcription 30 + rewrite 30 + look 5 + text 10 = 80 | 100 |
+| a hold with a live preview | preview request 16 + read 5 + transcription 30 + rewrite 30 + look 5 + backspaces 10 = 96 | 116 |
+
+A final text over 700 characters adds one read of 5 where it is typed. These sums take the transcription as one request of 30 seconds or a command of 60; a preview exists only with `http`. With herdr wedged as well, each failure also raises a toast through it, bounded at 10 seconds: a take without a preview then reaches 125 seconds, past the client's 120-second wait, so the client's report can come first and the take still finishes and is journaled. On a hold there is no client waiting; the watcher is back within the same sum and the report is the journal line.
+
+A herdr that answers but refuses or lags as long as it may takes longer, because each step then uses its whole time:
+
+| Step | Longest, in seconds |
+|---|---|
+| a call that types backspaces, a marker, or one piece of a long text | refusals 5 + the call after them 10 = 15 |
+| waiting for a marker | 30 + the last read 5 = 35 |
+| waiting for a piece to show | 5 + the last read 5 = 10 |
+| a take's first update | read 5 + marker 15 + its wait 35 + text 10 = 65 |
+| a further update that erases one batch | waiting for the box 1 + the last read 5 + batch 15 + text 10 = 31 |
+| erasing a preview of one batch before the final text | read 5 + marker 15 + its wait 35 + batch 15 + waiting for the box 65 + the second marker 15 + its wait 35 + taking it off 15 = 200 |
+| the same for `cancel` or a new hold's first update | read 5 + marker 15 + its wait 35 + batch 15 + waiting for the box 10 = 80 |
+
+The end of a hold waits for the preview request or the update in flight, whichever it is, and then runs the take: update 31 + read 5 + transcription 30 + rewrite 30 + erase 200 + text 10 = 306 seconds for a preview of up to 255 graphemes, toasts aside. A hold that ends in its first update adds 34, or 59 when that one replaces a kept preview, and one that finds a `cancel` at work in its pane waits for that first. Every further 256 graphemes add 15. `cancel` waits for its erase too, so its client gets the 120-second wait of `dictate`.
+
+The toast of a delivery failure goes through the same herdr and has its own 10-second bound, so when herdr is the program that wedged, the journal line is the report to rely on and the toast is best effort.
 
 ## 5. Push-to-talk
 
@@ -554,12 +581,11 @@ uncommitted tail of the recording through the `[stt] engine = "http"` endpoint
 every `poll_ms` and shows the live text in the input box (section 4, "Preview");
 `[stt] url` must be set as well. Any other configured engine gives no preview:
 the daemon says so once at start and runs the take as though the key were off.
-`tail_ms` is how much uncommitted audio a request carries past the last commit
-before the window is trimmed, and `overlap_ms` the audio before the last commit
-re-sent with it so a word split across the commit point is heard in context; a
-request never carries more than `tail_ms + overlap_ms` of audio back from the
-live edge, so uncommitted audio past `tail_ms` first pushes out the overlap
-before the commit. `poll_ms` is raised to 100 ms and `tail_ms` to 1000 ms when a
+`tail_ms` is how much audio past the last commit a request carries before the
+words still open are committed too (section 4, "Preview"), and `overlap_ms` the
+audio before a commit re-sent with it so a word split across the commit point is
+heard in context; a request never carries more than `tail_ms + overlap_ms`.
+`poll_ms` is raised to 100 ms and `tail_ms` to 1000 ms when a
 configuration file asks for less; `overlap_ms` has no floor above zero, and zero re-sends none of the committed audio. The preview request's
 2-second bound in the table under "Bounds on outward calls" is not a key.
 

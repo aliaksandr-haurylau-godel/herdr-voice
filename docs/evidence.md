@@ -3204,3 +3204,36 @@ observed latency per poll.
 Not verified: a live hold through the installed plugin, herdr and a microphone — the
 row was verified with a fake herdr, a fake engine and a fake clock only; other
 servers, models and hardware were not tried.
+
+## Taking the live preview out of a Claude Code box
+
+Run on 2026-12-27 and 2026-12-28 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide. "Busy" means 40 busy processes on 24 cores. The scripts typed into a real input box through `herdr pane` and read it back; nothing was submitted.
+
+Why a long preview stayed half erased: herdr queues every key of `pane send-keys` by itself, the queue holds 1024 entries, and the call stops at the first key that does not fit without saying how many went in.
+
+| Backspaces | Sent as | Calls refused |
+|---|---|---|
+| 2700 | one `send-keys` | 8 of 15 idle, 12 of 15 busy |
+| 6000 | one `send-keys` | 10 of 10 |
+| up to 3000 | `send-text` with up to 256 U+007F in a call | 0 of 15 busy; a call is one entry, taken whole or refused whole |
+
+One U+007F removes one grapheme: checked with a family emoji, a flag, a combining accent, a skin tone, Cyrillic and Devanagari.
+
+What the box shows, and when:
+
+| Question | Answer |
+|---|---|
+| from the last of 3000 backspaces to an empty box | 0.7 to 1.0 s idle, 1.3 to 3.8 s busy |
+| from a marker typed behind the preview to the box showing it | at most 0.11 s, busy too; spaces and line breaks ahead of it show |
+| one erase of exactly what stood ahead of that marker | the text ahead whole and nothing else left, 15 of 15 |
+| a long text in one call | 700 characters stay readable, 850 are folded into `[Pasted text]`; 3000 folded 16 of 16 |
+| 3000 characters in pieces, sent right behind pending backspaces | folded 31 of 32 |
+| the same, each piece sent once the box ends with the one before | folded 0 of 32 |
+
+`herdr pane read --source recent --lines 80` makes herdr scroll an idle agent's full-screen view up and down when the screen has fewer lines, visibly, in 384 to 594 ms. `--source detection` reads the bottom screen in 4 to 16 ms and scrolls nothing.
+
+The finished build, through the real daemon functions and that box: 20 of 20 previews of 3000 graphemes erased beside 40 busy processes with the text ahead whole, where the old build left 18 of 20 half erased; 10 of 10 final texts of 3000 characters readable and whole. Whole dictations through the daemon, with a pipe as the microphone and a scripted recognition server, passed the same checks. A final text behind a preview of 100 characters comes 0.26 to 0.54 s later than before, because the box is read in between.
+
+The live preview without ellipses was measured on ten real recordings against a local `whisper-server`, as the words of the final transcript found in the last preview: 1748 of 1977 with the old rule, 1866 with the new one. 42 of the missing words are one stretch of one recording that the server answered with a single word twice in a row. The recordings are private and are not in the repository.
+
+Not verified: a pane narrower than 174 columns, an agent other than Claude Code, macOS and Windows.
