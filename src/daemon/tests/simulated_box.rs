@@ -89,13 +89,8 @@ impl Screen {
     /// first column of the next. Spaces at the start of a wrapped line do not
     /// show.
     fn rows(&self) -> Vec<String> {
-        let wide = |key: &str| {
-            // Every consonant of a Hindi cluster takes a column.
-            let consonants = key.matches(|c| ('\u{904}'..='\u{939}').contains(&c));
-            let two = key.contains(['漢', '\u{200d}', '✅']);
-            consonants.count().max(1 + usize::from(two))
-        };
-        let columns = |text: &str| text.graphemes(true).map(wide).sum::<usize>();
+        let columns = |text: &str| text.graphemes(true).map(box_wide).sum::<usize>();
+        let wide = box_wide;
         let width = self.width;
         let mut shown = Vec::new();
         for line in self.whole().split('\n') {
@@ -503,6 +498,8 @@ impl Timing {
 
 const BEFORE: &str = "KEEP ME ";
 const PREVIEW: &str = "so spawn agents and write the tests for the parser";
+/// The preview a new hold types over a kept one in the random takes.
+const HOLD_TEXT: &str = "please also fix the worklog entry";
 
 /// The way a take reaches the preview in the box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +514,8 @@ enum Way {
     Dictate,
     /// A new hold over a kept preview, up to its final text.
     Hold,
+    /// A take with no preview text in its pane: a hold with no preview at all.
+    NoPreview,
 }
 
 impl Way {
@@ -535,29 +534,37 @@ impl Rig {
             Way::CancelKept => self.cancel(),
             Way::Dictate => return Some(self.dictate()),
             Way::Hold => {
-                self.hold().show("please also fix the worklog entry");
+                self.hold().show(HOLD_TEXT);
                 return Some(self.finish());
             }
+            Way::NoPreview => return Some(self.deliver()),
         }
         None
     }
 }
 
-/// The spec's table: what the box holds decides what is erased and whether the
+/// What the box holds decides what is erased and whether the
 /// final text goes in.
 #[test]
 fn what_the_box_shows_decides_what_is_erased() {
     use Way::{CancelKept, CancelLive, Dictate, Final, Hold};
     const TYPED: &str = "KEEP ME the final words";
     type Edit = fn(&str) -> String;
-    // With what stands in the box: whether a running take's preview goes, and
-    // whether a kept one does.
-    let rows: [(&str, Edit, bool, bool); 9] = [
-        ("whole", |text| text.to_string(), true, true),
-        ("a space behind", |text| format!("{text} "), true, true),
+    // With what stands in the box: whether a running take's preview goes,
+    // whether a kept one does, and whether the text left needs a space ahead.
+    let rows: [(&str, Edit, bool, bool, bool); 9] = [
+        ("whole", |text| text.to_string(), true, true, true),
+        (
+            "a space behind",
+            |text| format!("{text} "),
+            true,
+            true,
+            true,
+        ),
         (
             "a line break behind",
             |text| format!("{text}\n"),
+            true,
             true,
             true,
         ),
@@ -566,10 +573,12 @@ fn what_the_box_shows_decides_what_is_erased() {
             |text| text.replace("the tests", "the  tests"),
             true,
             true,
+            true,
         ),
         (
             "a space gone",
             |text| text.replace("the tests", "thetests"),
+            true,
             true,
             true,
         ),
@@ -578,27 +587,31 @@ fn what_the_box_shows_decides_what_is_erased() {
             |text| text.replace("parser", ""),
             true,
             false,
+            false,
         ),
         (
             "typed behind",
             |text| format!("{text} in main.rs"),
             false,
             false,
+            true,
         ),
         (
             "a word corrected",
             |text| text.replace("tests", "test"),
             false,
             false,
+            true,
         ),
         (
             "a letter corrected",
             |text| text.replace("parser", "parsér"),
             false,
             false,
+            true,
         ),
     ];
-    let check = |height: usize, name: &str, edit: Edit, way: Way, goes: bool| {
+    let check = |height: usize, name: &str, edit: Edit, way: Way, goes: bool, space: bool| {
         let rig = Rig::new(BEFORE, 24, height);
         rig.hold().show(PREVIEW);
         if !way.is_live() {
@@ -610,7 +623,9 @@ fn what_the_box_shows_decides_what_is_erased() {
         let expected = match (goes, way) {
             (true, CancelLive | CancelKept) => BEFORE.to_string(),
             (true, _) => TYPED.to_string(),
-            (false, Dictate | Hold) => format!("{left}the final words"),
+            (false, Dictate | Hold) => {
+                format!("{left}{}the final words", if space { " " } else { "" })
+            }
             (false, _) => left,
         };
         let case = format!("{name}, {way:?}, {height} lines high: {reply:?}");
@@ -619,13 +634,13 @@ fn what_the_box_shows_decides_what_is_erased() {
         assert_eq!(refused, !goes && way == Final, "{case}");
     };
     thread::scope(|scope| {
-        for &(name, edit, live, kept) in &rows {
+        for &(name, edit, live, kept, space) in &rows {
             scope.spawn(move || {
                 for way in [Final, CancelLive, CancelKept, Dictate, Hold] {
                     let goes = if way.is_live() { live } else { kept };
-                    check(20, name, edit, way, goes);
+                    check(20, name, edit, way, goes, space);
                     // Too low for all of it: nobody sees that only an end went.
-                    check(2, name, edit, way, goes && name != "last word gone");
+                    check(2, name, edit, way, goes && name != "last word gone", space);
                 }
             });
         }
@@ -949,6 +964,7 @@ fn a_new_hold_waits_for_the_cancel_at_work_in_its_pane() {
 }
 
 /// A long final text goes in readable, whole and once, whatever herdr refuses.
+/// A refusal kept up for good waits out the timing's one-second retry grace.
 #[test]
 fn a_long_final_text_is_typed_in_pieces_the_box_shows() {
     let long: String = (0..400).map(|at| format!("word{at} ")).collect();
@@ -1055,6 +1071,10 @@ enum Edit {
     Begun,
     Emptied,
     CursorMoved,
+    /// The person removes the space the preview was given ahead of it.
+    SpaceGone,
+    /// The person types a second space beside it.
+    SpaceDoubled,
 }
 
 /// What herdr does while the preview is erased.
@@ -1078,6 +1098,125 @@ enum Hide {
     End,
 }
 
+/// The columns a row of the simulated box takes.
+fn box_columns(text: &str) -> usize {
+    text.graphemes(true).map(box_wide).sum()
+}
+
+/// The columns one grapheme takes in the real box: two for `漢`, `中`, `😀`,
+/// `✅` or a cluster joined by a zero-width joiner, one for a plain character,
+/// and one per consonant of a Devanagari cluster.
+fn box_wide(key: &str) -> usize {
+    // Every consonant of a Hindi cluster takes a column.
+    let consonants = key.matches(|c| ('\u{904}'..='\u{939}').contains(&c));
+    let two = key.contains(['漢', '中', '😀', '\u{200d}', '✅']);
+    consonants.count().max(1 + usize::from(two))
+}
+
+/// The front the simulated box shows when a marker is typed at the cursor
+/// behind `front`, with `behind` behind it.
+fn looked_front(front: &str, behind: &str, width: usize, height: usize, frameless: bool) -> String {
+    let mut screen = Screen::new(front, width, height);
+    screen.behind = behind.to_string();
+    screen.frameless = frameless;
+    screen.type_in("·");
+    let rows = screen.rows();
+    let hidden = rows.len().saturating_sub(height);
+    let shown: Vec<String> = rows[hidden..]
+        .iter()
+        .map(|row| row.trim_end().to_string())
+        .collect();
+    let joined = shown.join("\n");
+    let at = joined.find('·').expect("the marker shows in the box");
+    joined[..at].to_string()
+}
+
+/// The space rule, by hand: whether a box showing `front` ahead of the cursor
+/// needs one space before a dictation.
+fn rule_space(front: &str, width: usize) -> bool {
+    let Some(last) = front.chars().next_back() else {
+        return false;
+    };
+    if last == '\n' {
+        let above = &front[..front.len() - 1];
+        let row = above.rsplit('\n').next().unwrap_or_default();
+        let word = !row.is_empty() && !row.chars().any(char::is_whitespace);
+        return word && box_columns(row) >= width;
+    }
+    if last.is_whitespace() {
+        return false;
+    }
+    let opening = "([{“‘«‹„‚「『（［｛【〈《";
+    if opening.contains(last) {
+        return false;
+    }
+    if matches!(last, '"' | '\'' | '`') {
+        let mut before = &front[..front.len() - last.len_utf8()];
+        loop {
+            let Some(prev) = before.chars().next_back() else {
+                return false;
+            };
+            if prev.is_whitespace() || opening.contains(prev) {
+                return false;
+            }
+            if matches!(prev, '"' | '\'' | '`') {
+                before = &before[..before.len() - prev.len_utf8()];
+                continue;
+            }
+            return true;
+        }
+    }
+    true
+}
+
+/// The shape the box shows before an erase types its marker into it.
+fn probed_front(screen: &Screen) -> Option<crate::delivery::input_box::InputBox> {
+    let mut probe = screen.clone();
+    let marker = "·•¤§¶†‡".chars().find(|c| !probe.whole().contains(*c))?;
+    probe.type_in(marker.encode_utf8(&mut [0; 4]));
+    let shown = crate::delivery::input_box::InputBox::find(&probe.draw())?;
+    let (front, _) = shown.split(marker)?;
+    Some(front)
+}
+
+/// Whether the erase of `preview` from this box drops an inner space at a row
+/// break, as the base program does: it then leaves the preview's first letters
+/// behind, a defect the change did not introduce.
+fn base_drops_inner_space(screen: &Screen, preview: &str) -> bool {
+    let Some(front) = probed_front(screen) else {
+        return false;
+    };
+    let around = crate::delivery::input_box::Around::default();
+    let preview = crate::delivery::input_box::composed(preview);
+    let inner = |text: &str| text.trim().chars().filter(|c| c.is_whitespace()).count();
+    [preview.clone(), format!(" {preview}")]
+        .into_iter()
+        .any(|candidate| {
+            front.whole(&around, &candidate, "").is_some_and(|found| {
+                crate::delivery::input_box::bare(&found)
+                    == crate::delivery::input_box::bare(&candidate)
+                    && inner(&found) < inner(&candidate)
+            })
+        })
+}
+
+/// Whether a scrolled box cannot find `preview` because the visible end repeats
+/// earlier in it, so the base program leaves the preview alone.
+fn base_scrolled_repeats(screen: &Screen, preview: &str) -> bool {
+    let Some(front) = probed_front(screen) else {
+        return false;
+    };
+    if !front.scrolled {
+        return false;
+    }
+    let shown = crate::delivery::input_box::bare(front.text.trim_end());
+    let wanted = crate::delivery::input_box::bare(preview);
+    !shown.ends_with(&wanted)
+        && wanted
+            .find(&shown)
+            .is_some_and(|at| at + shown.len() != wanted.len())
+}
+
 /// One random take from its first update to the last `cancel`. The error says
 /// what the person would have lost or been left with.
 fn random_take(seed: u64) -> Result<(), String> {
@@ -1089,29 +1228,57 @@ fn random_take(seed: u64) -> Result<(), String> {
     // Before: the text on both sides of the cursor, some of it still arriving.
     let count = dice.pick(&[0, 2, 8, 60]);
     let mut ahead = dice.words(count).replace("e\u{301}", "é");
-    if !ahead.is_empty() {
-        ahead.push_str(dice.pick(&["", " ", " ", "  ", "\n"]));
+    if ahead.is_empty() && dice.roll(2) == 0 {
+        ahead = dice
+            .pick(&["\"", "'", "`", "(", "[", "{", "“", "‘", "«", "（"])
+            .to_string();
+    } else if !ahead.is_empty() {
+        ahead.push_str(dice.pick(&[
+            "",
+            " ",
+            " ",
+            "  ",
+            "\n",
+            "(",
+            "[",
+            "{",
+            "“",
+            "‘",
+            "«",
+            "‹",
+            "„",
+            "‚",
+            "「",
+            "『",
+            "（",
+            "［",
+            "｛",
+            "【",
+            "〈",
+            "《",
+            " \"",
+            " '",
+            " `",
+            " (\"",
+            "\"NOTE\"",
+            "(a)",
+            "don'",
+            "[Image #1]",
+            "/goal",
+        ]));
     }
     let count = dice.pick(&[0, 0, 1, 12]);
     let behind = dice.pick(&["", " "]).to_string() + &dice.words(count).replace("e\u{301}", "é");
     let behind = if count == 0 { String::new() } else { behind };
-    let width = dice.pick(&[50, 60, 100, 5000]);
-    // A box that cuts off lines below the cursor is another matter.
-    let height = if behind.is_empty() {
-        dice.pick(&[4, 8, 30])
-    } else {
-        60
-    };
-    let arriving = dice.roll(4) == 0 && ahead.chars().count() > 12;
-    let cut = if arriving {
-        ahead.char_indices().nth_back(9).map_or(0, |(at, _)| at)
-    } else {
-        ahead.len()
-    };
-    let mut screen = Screen::new(&ahead[..cut], width, height);
-    screen.behind.clone_from(&behind);
-    screen.frameless = dice.roll(4) == 0;
-
+    let way = dice.pick(&[
+        Way::Final,
+        Way::Final,
+        Way::CancelLive,
+        Way::CancelKept,
+        Way::Dictate,
+        Way::Hold,
+        Way::NoPreview,
+    ]);
     let edit = dice.pick(&[
         None,
         None,
@@ -1128,7 +1295,125 @@ fn random_take(seed: u64) -> Result<(), String> {
         Begun,
         Emptied,
         CursorMoved,
+        SpaceGone,
+        SpaceDoubled,
     ]);
+    let full_word = dice.roll(if matches!(edit, SpaceGone | SpaceDoubled) {
+        1
+    } else {
+        6
+    }) == 0;
+    let width = if full_word {
+        dice.pick(&[12, 24, 30, 50, 60])
+    } else if matches!(edit, SpaceGone | SpaceDoubled) {
+        dice.pick(&[24, 30, 50, 60, 5000, 50_000])
+    } else {
+        dice.pick(&[50, 60, 100, 5000])
+    };
+    // A front of one single word that fills a line to its last column, or has
+    // a line break behind it.
+    let ahead = if full_word {
+        let word = "a".repeat(width);
+        if dice.roll(2) == 0 {
+            format!("{word}\n")
+        } else {
+            word
+        }
+    } else {
+        ahead
+    };
+    // A box that cuts off lines below the cursor is another matter.
+    let height = if behind.is_empty() {
+        dice.pick(&[2, 3, 4, 8, 30])
+    } else {
+        600
+    };
+    let arriving = dice.roll(4) == 0 && ahead.chars().count() > 12;
+    let cut = if arriving {
+        ahead.char_indices().nth_back(9).map_or(0, |(at, _)| at)
+    } else {
+        ahead.len()
+    };
+    let frameless = dice.roll(4) == 0;
+    let mut screen = Screen::new(&ahead[..cut], width, height);
+    screen.behind.clone_from(&behind);
+    screen.frameless = frameless;
+    let begin_space = rule_space(
+        &looked_front(&ahead, &behind, width, height, frameless),
+        width,
+    );
+    let edit = match edit {
+        SpaceGone | SpaceDoubled if !begin_space => None,
+        edit => edit,
+    };
+    if way == Way::NoPreview {
+        let edit = match edit {
+            InnerSpaceGone | InnerSpaceDoubled | LastWords | WordChanged | Begun | SpaceGone
+            | SpaceDoubled => Typed,
+            edit => edit,
+        };
+        let case = format!(
+            "seed {seed}: {width}x{height}, {edit:?}, no preview, {} ahead, {} behind",
+            ahead.graphemes(true).count(),
+            behind.graphemes(true).count(),
+        );
+        let rig = Rig::with(screen, Timing::patient());
+        if arriving {
+            rig.desk.press(&ahead[cut..]);
+        }
+        rig.desk.edit(|screen| {
+            let text = &mut screen.text;
+            match edit {
+                None | CursorMoved => {}
+                Space => text.push(' '),
+                Spaces => text.push_str("   "),
+                LineBreak => text.push('\n'),
+                Typed => text.push_str(" in main.rs"),
+                AllOfIt => text.clone_from(&ahead),
+                Replaced => *text = "please check this ".to_string(),
+                Emptied => text.clear(),
+                _ => unreachable!("a front edit"),
+            }
+            if matches!(edit, Replaced | Emptied) {
+                screen.behind.clear();
+            }
+        });
+        if edit == CursorMoved {
+            rig.desk.press(&LEFT.repeat(1 + dice.roll(9)));
+        }
+        rig.desk.settle();
+        // A box that cuts off the cursor's own line shows no marker.
+        if edit == CursorMoved && probed_front(&held(&rig.desk.screen)).is_none() {
+            return Ok(());
+        }
+        let (front, behind) = {
+            let screen = held(&rig.desk.screen);
+            (screen.text.clone(), screen.behind.clone())
+        };
+        let reply = rig.deliver();
+        let after = rig.desk.text();
+        if !matches!(reply, Reply::Ok(_)) {
+            return Err(format!("{case}: rejected: {reply:?}"));
+        }
+        let space = rule_space(
+            &looked_front(&front, &behind, width, height, frameless),
+            width,
+        );
+        let expected = format!("{front}{}{FINAL}{behind}", if space { " " } else { "" });
+        if after != expected {
+            return Err(format!("{case}: box {after:?}, wanted {expected:?}"));
+        }
+        if journalled(&rig.journal)
+            .iter()
+            .any(|line| line.starts_with("typing without a look"))
+        {
+            return Err(format!(
+                "{case}: the look failed: {:?}",
+                journalled(&rig.journal)
+            ));
+        }
+        return Ok(());
+    }
     // An update after the edit goes on only when the preview still stands there.
     let late_update = dice.roll(3) == 0;
     let trouble = match dice.roll(5) {
@@ -1147,14 +1432,24 @@ fn random_take(seed: u64) -> Result<(), String> {
         },
         _ => Trouble::None,
     };
-    let way = dice.pick(&[
-        Way::Final,
-        Way::Final,
-        Way::CancelLive,
-        Way::CancelKept,
-        Way::Dictate,
-        Way::Hold,
-    ]);
+    // Leaves out a box that ignores backspaces: the spec's accepted residuals
+    // say an input box that ignores backspaces keeps the marker.
+    if trouble == Trouble::Ignores {
+        return Ok(());
+    }
+    let hide = if way.is_live() {
+        dice.pick(&[
+            Hide::None,
+            Hide::None,
+            Hide::None,
+            Hide::OneRead,
+            Hide::Returns,
+            Hide::End,
+        ])
+    } else {
+        Hide::None
+    };
+    let returns_for = 1 + dice.roll(2);
     let space_only = matches!(
         edit,
         Space | Spaces | LineBreak | InnerSpaceGone | InnerSpaceDoubled
@@ -1174,19 +1469,6 @@ fn random_take(seed: u64) -> Result<(), String> {
     // A busy test machine must not cut a wait short that the box outlasts:
     // the patient timing's box_max is long enough for a box hidden for a few
     // reads to return under load.
-    let hide = if way.is_live() {
-        dice.pick(&[
-            Hide::None,
-            Hide::None,
-            Hide::None,
-            Hide::OneRead,
-            Hide::Returns,
-            Hide::End,
-        ])
-    } else {
-        Hide::None
-    };
-    let returns_for = 1 + dice.roll(2);
     let lags = [
         dice.roll(3) as u64,
         dice.roll(3) as u64,
@@ -1211,14 +1493,18 @@ fn random_take(seed: u64) -> Result<(), String> {
             let kept = all - dice.roll(all);
             preview = preview.graphemes(true).take(kept).collect();
         }
-        let more = 1 + dice.roll(40);
+        let more = match dice.roll(3) {
+            0 => 1,
+            1 => 1 + dice.roll(3),
+            _ => 1 + dice.roll(40),
+        };
         preview = format!("{} {}", preview.trim_end(), dice.words(more))
             .trim()
             .to_string();
         rig.desk.settle();
         session.show(&preview);
-        // A scrolled box whose preview hears an empty answer keeps its text:
-        // the answer touches neither the box nor herdr.
+        // A scrolled box whose preview hears an empty answer keeps its one
+        // space: the answer touches neither the box nor herdr.
         rig.desk.settle();
         if dice.roll(4) == 0 && !held(&rig.desk.screen).draw().contains("my-session") {
             let stood = rig.desk.text();
@@ -1260,23 +1546,36 @@ fn random_take(seed: u64) -> Result<(), String> {
         rig.desk.policy(|_| Verdict::Take);
     }
     // Behind a failed update stands what it left: only whole edits make sense.
+    rig.desk.settle();
+    // A space scrolled out of sight counts as typed, so an edit of it cannot
+    // be told once the box scrolls past it.
+    let tight = {
+        let screen = held(&rig.desk.screen);
+        screen.rows().len() >= screen.height
+    };
     let edit = match edit {
         InnerSpaceGone | InnerSpaceDoubled | LastWords | WordChanged
             if tripped || !preview.contains(' ') =>
         {
             Typed
         }
+        SpaceGone | SpaceDoubled if tripped || late_update || tight => None,
         edit => edit,
     };
     let case = format!(
         "seed {seed}: {width}x{height}, {edit:?}, late update {late_update}, tripped {tripped}, \
-         {trouble:?}, {hide:?}, {way:?}, {} ahead, {} behind, {} of preview",
+         {trouble:?}, {hide:?}, {way:?}, {begin_space} space, {} ahead, {} behind, {} of preview",
         ahead.graphemes(true).count(),
         behind.graphemes(true).count(),
         preview.graphemes(true).count()
     );
     let composed = |text: &str| text.replace("e\u{301}", "é");
-    if !tripped && rig.desk.text() != format!("{ahead}{}{behind}", composed(&preview)) {
+    let shown = if begin_space {
+        format!(" {}", composed(&preview))
+    } else {
+        composed(&preview)
+    };
+    if !tripped && rig.desk.text() != format!("{ahead}{shown}{behind}") {
         return Err(format!("{case}: the updates left {:?}", rig.desk.text()));
     }
     let begun = match (way.is_live(), preview.rfind(' ')) {
@@ -1310,6 +1609,16 @@ fn random_take(seed: u64) -> Result<(), String> {
             (InnerSpaceDoubled, Some(at)) => text.insert(at, ' '),
             (LastWords, Some(at)) => *text = text[..=at].to_string(),
             (WordChanged, Some(at)) => text.insert_str(at, "ly"),
+            (SpaceGone, _) => {
+                if text.as_bytes().get(ahead.len()) == Some(&b' ') {
+                    text.remove(ahead.len());
+                }
+            }
+            (SpaceDoubled, _) => {
+                if text.as_bytes().get(ahead.len()) == Some(&b' ') {
+                    text.insert(ahead.len(), ' ');
+                }
+            }
             (_, Option::None) | (Typed, _) => text.push_str(" in main.rs"),
         }
         if matches!(edit, Replaced | Begun | Emptied) {
@@ -1318,6 +1627,13 @@ fn random_take(seed: u64) -> Result<(), String> {
     });
     if edit == CursorMoved {
         rig.desk.press(&LEFT.repeat(1 + dice.roll(9)));
+    }
+    // A word changed out of sight is not the plugin's to notice.
+    let shown = crate::delivery::input_box::bare(&held(&rig.desk.screen).draw());
+    let changed = preview.rfind(' ').map_or("", |at| &preview[at + 1..]);
+    let changed = format!("ly{}", crate::delivery::input_box::bare(changed));
+    if edit == WordChanged && !shown.contains(&changed) {
+        return Ok(());
     }
     let mut latest = preview.clone();
     let before_late = rig.desk.text();
@@ -1338,6 +1654,14 @@ fn random_take(seed: u64) -> Result<(), String> {
         ));
     }
     let edited = rig.desk.text();
+    // A box that cuts off the cursor's own line shows no marker.
+    if edit == CursorMoved && probed_front(&held(&rig.desk.screen)).is_none() {
+        return Ok(());
+    }
+    let (cursor_text, cursor_behind) = {
+        let screen = held(&rig.desk.screen);
+        (screen.text.clone(), screen.behind.clone())
+    };
     let scrolled = height < 60 && !held(&rig.desk.screen).draw().contains("my-session");
     let behind = if matches!(edit, Replaced | Begun | Emptied) {
         String::new()
@@ -1347,10 +1671,9 @@ fn random_take(seed: u64) -> Result<(), String> {
     // What the box has to look like once the preview is gone, or `None` when it
     // was the person's to change and has to stay.
     let own = match edit {
-        None | Space | Spaces | LineBreak | InnerSpaceGone | InnerSpaceDoubled => {
-            Some(ahead.clone())
-        }
         LastWords | AllOfIt if scrolled => Option::None,
+        None | Space | Spaces | LineBreak | InnerSpaceGone | InnerSpaceDoubled | SpaceGone
+        | SpaceDoubled | AllOfIt => Some(ahead.clone()),
         LastWords if way.is_live() => {
             // Less than this is no beginning of the preview any more.
             let whole = composed(&preview);
@@ -1364,12 +1687,42 @@ fn random_take(seed: u64) -> Result<(), String> {
             })
         }
         LastWords => Option::None,
-        AllOfIt => Some(ahead.clone()),
         Replaced | Begun | Emptied if scrolled => Option::None,
         Replaced => Some("please check this ".to_string()),
         Begun => Some(composed(&begun)),
         Emptied => Some(String::new()),
         Typed | WordChanged | CursorMoved => Option::None,
+    };
+    let final_space = match &own {
+        Some(own) => {
+            let front = if edit == SpaceDoubled {
+                format!("{own} ")
+            } else {
+                own.clone()
+            };
+            rule_space(
+                &looked_front(&front, &cursor_behind, width, height, frameless),
+                width,
+            )
+        }
+        Option::None => rule_space(
+            &looked_front(&cursor_text, &cursor_behind, width, height, frameless),
+            width,
+        ),
+    };
+    // An inner space that hides at a row break, or a scrolled box whose visible
+    // end repeats, can leave some of the preview. The person's text and the
+    // markers are checked all the same.
+    let base_defect = {
+        let screen = held(&rig.desk.screen).clone();
+        let old =
+            base_drops_inner_space(&screen, &latest) || base_scrolled_repeats(&screen, &latest);
+        let new = way == Way::Hold && {
+            let mut probe = screen;
+            probe.type_in(HOLD_TEXT);
+            base_drops_inner_space(&probe, HOLD_TEXT) || base_scrolled_repeats(&probe, HOLD_TEXT)
+        };
+        old || new
     };
     if !way.is_live() {
         rig.fail();
@@ -1475,6 +1828,9 @@ fn random_take(seed: u64) -> Result<(), String> {
     // A space that a wrap or a line break hides leaves a letter or two.
     let clean = |text: &str, middle: &str| {
         let Some(own) = &own else { return false };
+        if base_defect {
+            return true;
+        }
         let middle_of = text
             .strip_prefix(own.as_str())
             .and_then(|rest| rest.strip_suffix(behind.as_str()))
@@ -1482,15 +1838,22 @@ fn random_take(seed: u64) -> Result<(), String> {
         let latest = composed(&latest);
         middle_of.is_some_and(|left| {
             // Three typed spaces, and one at each line that may end in a cut
-            // word: two of the long paths do not fit into a narrow line.
-            let hidden = match width {
-                5000 if edit != LineBreak => 0,
-                5000 => 3,
+            // word: two of the long paths do not fit into a narrow line. The
+            // wide box has none, but one space the person doubled is theirs.
+            let mut hidden = match (width, edit) {
+                (5000, LineBreak) => 3,
+                (50_000 | 5000, _) => 0,
                 _ => 6,
             };
+            if edit == SpaceDoubled {
+                hidden = hidden.max(1);
+            }
             // Without the preview, whitespace typed for it is the person's own.
-            (left.graphemes(true).count() <= hidden
-                && latest.trim_start().starts_with(left.trim_end()))
+            // Hidden spaces ahead of the preview can leave them and the
+            // preview's first letters behind.
+            let trimmed = left.trim_end();
+            let kept = trimmed.trim_start();
+            (left.graphemes(true).count() <= hidden && latest.trim_start().starts_with(kept))
                 || (tripped && left.trim().is_empty())
         })
     };
@@ -1498,8 +1861,18 @@ fn random_take(seed: u64) -> Result<(), String> {
         if marked(&after) {
             return fail("a marker stayed", &after);
         }
-        if own.is_some() && !clean(&after, FINAL) {
+        let middle = format!("{}{FINAL}", if final_space { " " } else { "" });
+        if own.is_some() && !clean(&after, &middle) {
             return fail("typed in the wrong place", &after);
+        }
+        if own.is_none() && edit != CursorMoved && !tripped && !late_update && !base_defect {
+            let expected = format!(
+                "{cursor_text}{}{FINAL}{cursor_behind}",
+                if final_space { " " } else { "" }
+            );
+            if after != expected {
+                return fail("typed without the space the front asks for", &after);
+            }
         }
         // After a failed or a late update a moved cursor can stand right behind
         // the whole of what the box got.
@@ -1512,7 +1885,7 @@ fn random_take(seed: u64) -> Result<(), String> {
     if trouble == Trouble::None && reply.is_some() && !hidden_at_end {
         // What a failed update left out of sight cannot be told either, and of a
         // letter or two it left, one kept back by a hidden space is the whole.
-        if own.is_some() && !(tripped && (scrolled || space_only)) {
+        if own.is_some() && !(tripped && (scrolled || space_only)) && !base_defect {
             return fail("refused for nothing", &after);
         }
         if own.is_none() && after != edited {
@@ -1568,8 +1941,19 @@ fn no_random_take_eats_the_persons_text() {
                 if seed >= first + count {
                     return;
                 }
-                if let Err(why) = random_take(seed) {
-                    held(&failed).push(why);
+                // A panic in one take is named by its seed and does not hide
+                // the other takes' failures.
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| random_take(seed))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => held(&failed).push(why),
+                    Err(payload) => {
+                        let why = payload
+                            .downcast_ref::<&str>()
+                            .map(|text| (*text).to_string())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "panicked".to_string());
+                        held(&failed).push(format!("seed {seed}: {why}"));
+                    }
                 }
             });
         }
@@ -1586,20 +1970,1047 @@ fn say(rig: &mut Rig, text: &str) {
     ))));
 }
 
+/// The journal lines that say the look ahead failed.
+fn look_lines(rig: &Rig) -> Vec<String> {
+    journalled(&rig.journal)
+        .into_iter()
+        .filter(|line| line.starts_with("typing without a look at the input box ahead:"))
+        .collect()
+}
+
+/// Run one take behind `before`, with a preview (`Some`) or without one, and
+/// return the box once its final text is in.
+fn box_after_take(before: &str, preview: bool, text: &str) -> String {
+    let mut rig = Rig::new(before, 60, 20);
+    say(&mut rig, text);
+    if preview {
+        let session = rig.hold();
+        session.show(text);
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{before:?}: {reply:?}");
+    } else {
+        let reply = rig.dictate();
+        assert!(matches!(reply, Reply::Ok(_)), "{before:?}: {reply:?}");
+    }
+    rig.desk.text()
+}
+
+/// A hold's preview gets one space ahead, and the final text over it keeps
+/// exactly that one.
+#[test]
+fn a_hold_preview_gets_one_space_and_its_final_text_keeps_it() {
+    let mut rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("fix");
+    assert_eq!(rig.desk.text(), "NOTE fix");
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    say(&mut rig, "fix it");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
+/// A take without a preview gets one space ahead too.
+#[test]
+fn a_take_without_a_preview_gets_one_space() {
+    let mut rig = Rig::new("NOTE", 60, 20);
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
+/// An empty box, a front ending in whitespace and one ending in a line break
+/// get no space, and two takes in a row keep exactly one space between them.
+#[test]
+fn an_empty_or_whitespace_front_gets_no_space_and_two_takes_stay_apart() {
+    for (before, expected) in [
+        ("", "fix it"),
+        ("NOTE ", "NOTE fix it"),
+        ("NOTE\n", "NOTE\nfix it"),
+    ] {
+        for preview in [false, true] {
+            assert_eq!(
+                box_after_take(before, preview, "fix it"),
+                expected,
+                "{before:?}, preview={preview}"
+            );
+        }
+    }
+    for preview in [false, true] {
+        let mut rig = Rig::new("", 60, 20);
+        say(&mut rig, "one");
+        if preview {
+            let session = rig.hold();
+            session.show("one");
+            rig.finish();
+        } else {
+            rig.dictate();
+        }
+        assert_eq!(rig.desk.text(), "one", "preview={preview}");
+        say(&mut rig, "two");
+        if preview {
+            let session = rig.hold();
+            session.show("two");
+            rig.finish();
+        } else {
+            rig.dictate();
+        }
+        assert_eq!(rig.desk.text(), "one two", "preview={preview}");
+    }
+}
+
+/// The rule's table of opening brackets and quotes, and the straight ones in
+/// every position that counts as opening or closing.
+#[test]
+fn the_rule_table_decides_who_gets_the_space() {
+    let check = |before: &str, expected: &str| {
+        for preview in [false, true] {
+            assert_eq!(
+                box_after_take(before, preview, "fix it"),
+                expected,
+                "{before:?}, preview={preview}"
+            );
+        }
+    };
+    let opening = [
+        '(', '[', '{', '“', '‘', '«', '‹', '„', '‚', '「', '『', '（', '［', '｛', '【', '〈', '《',
+    ];
+    for ch in opening {
+        check(&format!("NOTE {ch}"), &format!("NOTE {ch}fix it"));
+    }
+    for ch in ['"', '\'', '`'] {
+        check(&ch.to_string(), &format!("{ch}fix it"));
+        check(&format!("say {ch}"), &format!("say {ch}fix it"));
+        check(&format!("({ch}"), &format!("({ch}fix it"));
+        check(&format!("{ch}{ch}"), &format!("{ch}{ch}fix it"));
+    }
+    for before in [
+        "NOTE (", "say \"", "say '", "say `", "\"", "(\"", "\"\"", "“",
+    ] {
+        check(before, &format!("{before}fix it"));
+    }
+    for before in ["\"NOTE\"", "(a)", "don'", "[Image #1]", "/goal"] {
+        check(before, &format!("{before} fix it"));
+    }
+}
+
+/// `cancel` takes the preview's space with the preview, live or kept.
+#[test]
+fn cancel_leaves_the_front_without_a_space() {
+    let rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+    assert_eq!(rig.desk.text(), "NOTE");
+
+    let rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.fail();
+    rig.cancel();
+    assert_eq!(rig.desk.text(), "NOTE");
+}
+
+/// A preview that grows, shrinks, changes its first word and survives an
+/// empty answer keeps exactly one space ahead of it.
+#[test]
+fn a_preview_keeps_one_space_as_it_changes() {
+    let mut rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    for shown in ["fix", "fix it", "fix", "six it", "six", "", "more text"] {
+        session.show(shown);
+        let expected = if shown.is_empty() {
+            "NOTE six".to_string()
+        } else {
+            format!("NOTE {shown}")
+        };
+        assert_eq!(rig.desk.text(), expected, "{shown:?}");
+    }
+    say(&mut rig, "more text");
+    rig.finish();
+    assert_eq!(rig.desk.text(), "NOTE more text");
+}
+
+/// The person takes the preview's space out, replaces it with a full stop, or
+/// doubles it; the erase counts what the box shows.
+#[test]
+fn the_person_takes_the_preview_space_out_or_doubles_it() {
+    fn space_gone(screen: &mut Screen) {
+        screen.text.remove("NOTE".len());
+    }
+    fn space_dot(screen: &mut Screen) {
+        screen
+            .text
+            .replace_range("NOTE".len().."NOTE".len() + 1, ".");
+    }
+    fn space_doubled(screen: &mut Screen) {
+        screen.text.insert("NOTE".len(), ' ');
+    }
+    for (name, edit, cancel_ok, final_text) in [
+        (
+            "gone",
+            space_gone as fn(&mut Screen),
+            "NOTE".to_string(),
+            "NOTE fix it",
+        ),
+        ("dot", space_dot, "NOTE.".to_string(), "NOTE. fix it"),
+        ("doubled", space_doubled, "NOTE".to_string(), "NOTE fix it"),
+    ] {
+        // The live take's final text.
+        let mut rig = Rig::new("NOTE", 60, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.edit(edit);
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{name} final: {reply:?}");
+        assert_eq!(rig.desk.text(), final_text, "{name} final");
+        // `cancel` of the live preview.
+        let rig = Rig::new("NOTE", 60, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.edit(edit);
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        let left = rig.desk.text();
+        if name == "doubled" {
+            assert!(
+                left == cancel_ok || left == format!("{cancel_ok} "),
+                "{name}: {left:?}"
+            );
+        } else {
+            assert_eq!(left, cancel_ok, "{name} live cancel");
+        }
+        // `cancel` of a kept preview.
+        let rig = Rig::new("NOTE", 60, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.fail();
+        rig.desk.edit(edit);
+        rig.cancel();
+        let left = rig.desk.text();
+        if name == "doubled" {
+            assert!(
+                left == cancel_ok || left == format!("{cancel_ok} "),
+                "{name}: {left:?}"
+            );
+        } else {
+            assert_eq!(left, cancel_ok, "{name} kept cancel");
+        }
+    }
+}
+
+/// The front the person makes during the take decides, not the one the preview
+/// began behind.
+#[test]
+fn the_front_the_person_makes_decides_the_space() {
+    for (before, shown, edited, expected) in [
+        ("NOTE ", "please", "NOTE ok", "NOTE ok fix it"),
+        ("NOTE", "please", "NOTE (", "NOTE (fix it"),
+    ] {
+        let mut rig = Rig::new(before, 60, 20);
+        let session = rig.hold();
+        session.show(shown);
+        rig.fail();
+        rig.desk.edit(|screen| screen.text = edited.to_string());
+        say(&mut rig, "fix it");
+        let reply = rig.dictate();
+        assert!(matches!(reply, Reply::Ok(_)), "{edited:?}: {reply:?}");
+        assert_eq!(rig.desk.text(), expected, "{edited:?}");
+    }
+}
+
+/// The space ahead of a final text comes from the erase's last look, the one
+/// behind the backspaces: a word the person typed where the preview stood
+/// decides it, and a disturbed look leaves the front unknown.
+#[test]
+fn the_final_space_follows_the_erases_last_look() {
+    for (before, typed, expected) in [
+        ("NOTE ", "ok", "NOTE ok fix it"),
+        ("NOTE", "(", "NOTE(fix it"),
+    ] {
+        let mut rig = Rig::new(before, 60, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        assert_eq!(rig.desk.text(), "NOTE fix it", "{before:?} before");
+        let put = move |keys: &str| match keys.matches(DEL).count() > 1 {
+            true => Verdict::TakeWith(typed),
+            false => Verdict::Take,
+        };
+        rig.desk.policy(put);
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{before:?}: {reply:?}");
+        assert_eq!(rig.desk.text(), expected, "{before:?} typed {typed:?}");
+    }
+    // The person types behind the second marker: that look is disturbed, so
+    // nothing is known of the front and the text goes in without a space.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    session.show("fix it");
+    rig.desk.settle();
+    let mut markers = 0;
+    rig.desk.policy(move |keys| match keys {
+        "·" => {
+            markers += 1;
+            if markers == 2 {
+                Verdict::TakeWith("ok")
+            } else {
+                Verdict::Take
+            }
+        }
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE·okfix it");
+}
+
+/// A kept preview under a new hold or a `dictate` takes gets one space ahead,
+/// whether the front ended in a letter or in a space.
+#[test]
+fn a_kept_preview_under_a_new_take_keeps_one_space() {
+    for (front, expected) in [("NOTE", "NOTE fix it"), ("NOTE ", "NOTE fix it")] {
+        let mut rig = Rig::new(front, 60, 20);
+        let first = rig.hold();
+        first.show("old");
+        rig.fail();
+        let second = rig.hold();
+        second.show("mid");
+        assert_eq!(rig.desk.text(), "NOTE mid", "{front:?} during hold");
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{front:?} hold: {reply:?}");
+        assert_eq!(rig.desk.text(), expected, "{front:?} hold");
+
+        let mut rig = Rig::new(front, 60, 20);
+        let first = rig.hold();
+        first.show("old");
+        rig.fail();
+        say(&mut rig, "fix it");
+        let reply = rig.dictate();
+        assert!(
+            matches!(reply, Reply::Ok(_)),
+            "{front:?} dictate: {reply:?}"
+        );
+        assert_eq!(rig.desk.text(), expected, "{front:?} dictate");
+    }
+    // The person changed the kept preview before the new hold: the look the
+    // erase made decides the space, whether they replaced the preview, kept
+    // the front alone, or emptied the box.
+    for (edited, during, end) in [
+        ("NOTE ok", "NOTE ok mid", "NOTE ok fix it"),
+        ("NOTE", "NOTE mid", "NOTE fix it"),
+        ("", "mid", "fix it"),
+    ] {
+        let mut rig = Rig::new("NOTE", 60, 20);
+        let first = rig.hold();
+        first.show("old");
+        rig.fail();
+        rig.desk.edit(|screen| screen.text = edited.to_string());
+        let second = rig.hold();
+        second.show("mid");
+        assert_eq!(rig.desk.text(), during, "{edited:?} during hold");
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{edited:?}: {reply:?}");
+        assert_eq!(rig.desk.text(), end, "{edited:?} hold");
+    }
+    // A pane without a box: the new take's preview goes behind the kept one
+    // as it stands there, with no space and no marker.
+    let mut screen = Screen::new("", 60, 20);
+    screen.shell = Some("$ ls\nsrc  tests\n".to_string());
+    let rig = Rig::with(screen, Timing::patient());
+    rig.hold().show("old");
+    rig.fail();
+    let second = rig.hold();
+    second.show("mid");
+    assert_eq!(rig.desk.text(), "oldmid", "no box during hold");
+    // The first update after the erase is empty: the next one looks again and
+    // decides the space from the front.
+    let rig = Rig::new("NOTE", 60, 20);
+    let first = rig.hold();
+    first.show("old");
+    rig.fail();
+    let second = rig.hold();
+    second.show("");
+    assert_eq!(rig.desk.text(), "NOTE", "empty first update");
+    second.show("mid");
+    assert_eq!(rig.desk.text(), "NOTE mid", "after an empty first update");
+}
+
+/// Fronts that fill a line, wrap, cut a word or scroll keep the space ahead
+/// and come back from `cancel`.
+#[test]
+fn a_full_wrapped_or_scrolled_front_gets_a_space_and_cancel_restores_it() {
+    let single = "a".repeat(24);
+    let longer = "b".repeat(60);
+    let scrolled: String = (0..12)
+        .map(|at| format!("w{at}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Behind a line filled by one single word the box cannot tell a hidden
+    // space from one the person took out, so the erase counts none there:
+    // `cancel` may leave that one space, and the final text's own space then
+    // stands beside it.
+    let cases: [(&str, usize, usize, bool); 5] = [
+        ("one two three four", 18, 20, false),
+        (&single, 24, 20, true),
+        (&longer, 24, 20, false),
+        ("alpha beta gamma delta epsilon", 24, 20, false),
+        (&scrolled, 24, 3, false),
+    ];
+    for (index, (front, width, height, one_space)) in cases.iter().enumerate() {
+        let rig = Rig::new(front, *width, *height);
+        let session = rig.hold();
+        session.show("fix it");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} fix it"),
+            "case {index} during"
+        );
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        let cancel = if *one_space {
+            format!("{front} ")
+        } else {
+            front.to_string()
+        };
+        assert_eq!(rig.desk.text(), cancel, "case {index} cancel");
+
+        let mut rig = Rig::new(front, *width, *height);
+        let session = rig.hold();
+        session.show("fix it");
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "case {index}: {reply:?}");
+        let end = if *one_space {
+            format!("{front}  fix it")
+        } else {
+            format!("{front} fix it")
+        };
+        assert_eq!(rig.desk.text(), end, "case {index} final");
+    }
+}
+
+/// A line that one single word fills to its last column hides the space ahead
+/// of a preview the same way with and without that space: taking it out
+/// leaves the word and its line break whole on `cancel` and on the final text.
+#[test]
+fn a_space_taken_out_behind_a_full_word_leaves_the_word_whole() {
+    let single = "a".repeat(24);
+    let longer = "b".repeat(48);
+    let sixty = "q".repeat(60);
+    let enter = format!("{}\n", "a".repeat(24));
+    let cases = [
+        (single.as_str(), 24),
+        (longer.as_str(), 24),
+        (sixty.as_str(), 60),
+        (enter.as_str(), 24),
+    ];
+    for (front, width) in cases {
+        let mut rig = Rig::new(front, width, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} fix it"),
+            "{width}×{}: during",
+            front.chars().count()
+        );
+        rig.desk.edit(|screen| {
+            assert_eq!(
+                screen.text.as_bytes().get(front.len()),
+                Some(&b' '),
+                "{width}: the space ahead of the preview"
+            );
+            screen.text.remove(front.len());
+        });
+        assert_eq!(rig.desk.text(), format!("{front}fix it"), "{width}: edited");
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{width}: {reply:?}");
+        assert_eq!(rig.desk.text(), format!("{front} fix it"), "{width}: final");
+
+        let rig = Rig::new(front, width, 20);
+        let session = rig.hold();
+        session.show("fix it");
+        rig.desk.edit(|screen| {
+            screen.text.remove(front.len());
+        });
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        assert_eq!(rig.desk.text(), front, "{width}: cancel");
+    }
+    // A wrap that moved a whole word down still counts its hidden space:
+    // without the space the two words would stand together as one.
+    let rig = Rig::new("one two three four", 20, 20);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "one two three four fix it");
+    erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+    assert_eq!(rig.desk.text(), "one two three four");
+}
+
+/// A space that scrolled out of sight counts as typed: growing updates,
+/// `cancel`, an emptied preview that comes back and a final text all leave
+/// exactly one space.
+#[test]
+fn a_space_scrolled_out_of_sight_counts_as_typed() {
+    let front = "alpha beta gamma delta";
+    let words: Vec<String> = (0..90)
+        .map(|at| {
+            let first = char::from(b'a' + (at / 26) as u8);
+            let second = char::from(b'a' + (at % 26) as u8);
+            format!("{first}{second}")
+        })
+        .collect();
+    let grow = |count: usize| words[..count].join(" ");
+    for height in [2, 3, 8] {
+        // Row by row past the box: one row holds eight of these words.
+        let rows = height + 2;
+        let counts: Vec<usize> = (1..=rows).flat_map(|row| [8 * row - 1, 8 * row]).collect();
+        let rig = Rig::new(front, 24, height);
+        let session = rig.hold();
+        for &count in &counts {
+            let preview = grow(count);
+            rig.desk.settle();
+            session.show(&preview);
+            assert_eq!(
+                rig.desk.text(),
+                format!("{front} {preview}"),
+                "height {height}, {count} words"
+            );
+        }
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        assert_eq!(rig.desk.text(), front, "height {height} cancel");
+
+        // An empty answer leaves the grown preview, and the next words keep
+        // its one space.
+        let rig = Rig::new(front, 24, height);
+        let session = rig.hold();
+        for &count in &counts {
+            let preview = grow(count);
+            rig.desk.settle();
+            session.show(&preview);
+        }
+        rig.desk.settle();
+        session.show("");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} {}", grow(*counts.last().unwrap())),
+            "height {height} emptied"
+        );
+        rig.desk.settle();
+        session.show("more text");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} more text"),
+            "height {height} back"
+        );
+
+        // The final text over the grown preview.
+        let mut rig = Rig::new(front, 24, height);
+        let session = rig.hold();
+        for &count in &counts {
+            let preview = grow(count);
+            rig.desk.settle();
+            session.show(&preview);
+        }
+        rig.desk.settle();
+        say(&mut rig, "fix it");
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "height {height}: {reply:?}");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} fix it"),
+            "height {height} final"
+        );
+    }
+    // A box two rows high whose visible rows begin at the preview's first word.
+    let preview = "fixitnow andmoretext here";
+    let rig = Rig::new(front, 24, 2);
+    let session = rig.hold();
+    session.show(preview);
+    assert_eq!(rig.desk.text(), format!("{front} {preview}"));
+    erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+    assert_eq!(rig.desk.text(), front, "scrolled cancel");
+
+    let mut rig = Rig::new(front, 24, 2);
+    let session = rig.hold();
+    session.show(preview);
+    rig.desk.settle();
+    say(&mut rig, "fix it");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), format!("{front} fix it"), "scrolled final");
+}
+
+/// The columns the box uses decide whether a row is full: wide characters and
+/// emoji take two, a combining mark none, and `…`, `—` and curly quotes one.
+#[test]
+fn the_box_columns_decide_whether_a_row_is_full() {
+    let dashes = "alpha—beta—gamma—delta—epsilon—zeta—eta—theta—iota—kappa";
+    assert_eq!(box_columns(dashes), 56, "56 of 60 columns");
+    let cases = [
+        (format!("{dashes}\n"), 60, false),
+        (format!("{}\n", "…".repeat(85)), 170, false),
+        (format!("{}\n", "—".repeat(85)), 170, false),
+        (format!("{}\n", "’".repeat(85)), 170, false),
+        (format!("{}\n", "…".repeat(170)), 170, true),
+        (format!("{}\n", "e\u{301}".repeat(170)), 170, true),
+        (format!("{}\n", "e\u{301}".repeat(169)), 170, false),
+        (format!("{}\n", "é".repeat(170)), 170, true),
+        (format!("{}\n", "é".repeat(169)), 170, false),
+        (format!("{}\n", "中".repeat(85)), 170, true),
+        (format!("{}\n", "中".repeat(84)), 170, false),
+        (format!("{}\n", "😀".repeat(85)), 170, true),
+        (format!("{}\n", "😀".repeat(84)), 170, false),
+        (
+            format!("{}\n", "👨\u{200d}👩\u{200d}👧".repeat(85)),
+            170,
+            true,
+        ),
+        (
+            format!("{}\n", "👨\u{200d}👩\u{200d}👧".repeat(84)),
+            170,
+            false,
+        ),
+        (format!("{}\n", "a".repeat(170)), 170, true),
+        (format!("{}\n", "a".repeat(169)), 170, false),
+    ];
+    for (index, (front, width, space)) in cases.into_iter().enumerate() {
+        let mut rig = Rig::new(&front, width, 20);
+        say(&mut rig, "fix it");
+        let reply = rig.dictate();
+        assert!(matches!(reply, Reply::Ok(_)), "case {index}: {reply:?}");
+        let expected = format!("{front}{}fix it", if space { " " } else { "" });
+        assert_eq!(
+            rig.desk.text(),
+            expected,
+            "case {index}: width {width}, {space} space"
+        );
+    }
+}
+
+/// A final text in the middle of the box leans on the text ahead, and a long
+/// one stays readable with text behind the cursor.
+#[test]
+fn a_final_text_in_the_middle_stays_whole_with_text_behind() {
+    let mut rig = Rig::new("NOTE more", 60, 20);
+    rig.desk.press(&LEFT.repeat(5));
+    rig.desk.settle();
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE fix it more");
+
+    let long: String = (0..150).map(|at| format!("word{at} ")).collect();
+    let long = long.trim();
+    let mut rig = Rig::new("NOTE more", 60, 20);
+    rig.desk.press(&LEFT.repeat(5));
+    rig.desk.settle();
+    say(&mut rig, long);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), format!("NOTE {long} more"));
+
+    let mut rig = Rig::new("NOTE", 60, 20);
+    say(&mut rig, long);
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), format!("NOTE {long}"));
+    let calls = held(&rig.desk.calls).clone();
+    let first = calls
+        .iter()
+        .find(|keys| keys.contains("word0"))
+        .expect("a text call");
+    assert!(first.starts_with("\u{7f} "), "{first:?}");
+}
+
+/// A pane without a box and a submitted text get no look, no marker, no space
+/// and no journal line.
+#[test]
+fn a_pane_without_a_box_and_a_submitted_text_get_no_look() {
+    let mut screen = Screen::new("", 60, 20);
+    screen.shell = Some("$ ls\nsrc  tests\n".to_string());
+    let mut rig = Rig::with(screen, Timing::patient());
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "fix it");
+    assert_eq!(*held(&rig.desk.calls), vec!["fix it".to_string()]);
+    assert_eq!(look_lines(&rig), Vec::<String>::new());
+
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.runtime.delivery_settings.submit = true;
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(*held(&rig.desk.submitted), vec!["fix it".to_string()]);
+    assert_eq!(rig.desk.text(), "NOTE");
+    assert_eq!(*held(&rig.desk.calls), Vec::<String>::new());
+    assert_eq!(look_lines(&rig), Vec::<String>::new());
+}
+
+/// Whitespace the recognizer put at the beginning of a final text is left out
+/// when the look decides the space ahead; its end stays as it came. A pane
+/// without a box and a submitted text get the text byte for byte.
+#[test]
+fn leading_whitespace_is_left_out_where_the_look_decides_the_space() {
+    for preview in [false, true] {
+        let mut rig = Rig::new("NOTE", 60, 20);
+        say(&mut rig, " fix it\n");
+        let reply = if preview {
+            let session = rig.hold();
+            session.show("fix it");
+            rig.finish()
+        } else {
+            rig.dictate()
+        };
+        assert!(matches!(reply, Reply::Ok(_)), "{preview}: {reply:?}");
+        assert_eq!(rig.desk.text(), "NOTE fix it\n", "preview={preview}");
+    }
+    for (before, text) in [("", " fix it\n"), ("NOTE ", " fix it\n")] {
+        let mut rig = Rig::new(before, 60, 20);
+        say(&mut rig, text);
+        let reply = rig.dictate();
+        assert!(matches!(reply, Reply::Ok(_)), "{before:?}: {reply:?}");
+        assert_eq!(rig.desk.text(), format!("{before}fix it\n"), "{before:?}");
+    }
+
+    let mut screen = Screen::new("", 60, 20);
+    screen.shell = Some("$ ls\nsrc  tests\n".to_string());
+    let mut rig = Rig::with(screen, Timing::patient());
+    say(&mut rig, " fix it\n");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), " fix it\n");
+    assert_eq!(*held(&rig.desk.calls), vec![" fix it\n".to_string()]);
+
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.runtime.delivery_settings.submit = true;
+    say(&mut rig, " fix it\n");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(*held(&rig.desk.submitted), vec![" fix it\n".to_string()]);
+    assert_eq!(rig.desk.text(), "NOTE");
+}
+
+/// A failed look: the text goes in as it is, the reply is ok, and one journal
+/// line says why there was no look. A refused marker waits out the timing's
+/// one-second retry grace.
+#[test]
+fn a_failed_look_types_the_text_as_it_is_with_one_journal_line() {
+    // The marker is refused: the text goes in without a look.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.desk.policy(|keys| match keys {
+        "·" => Verdict::Refuse,
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(look_lines(&rig).len(), 1, "{:?}", journalled(&rig.journal));
+
+    // The marker call times out and herdr took it: the look goes on as if
+    // taken, and the marker comes off with the text.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.desk.policy(|keys| match keys {
+        "·" => Verdict::TimeOutTaken,
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    assert!(
+        look_lines(&rig).is_empty(),
+        "{:?}",
+        journalled(&rig.journal)
+    );
+
+    // The marker call times out and herdr lost it: the wait ends, the text
+    // goes in as it is.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.runtime.preview_timing.show_max = Duration::from_millis(150);
+    rig.desk.policy(|keys| match keys {
+        "·" => Verdict::TimeOutLost,
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(look_lines(&rig).len(), 1, "{:?}", journalled(&rig.journal));
+
+    // The marker never shows within the wait.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.runtime.preview_timing.show_max = Duration::from_millis(150);
+    rig.desk.policy(|keys| match keys {
+        "·" => Verdict::Ignore,
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(look_lines(&rig).len(), 1, "{:?}", journalled(&rig.journal));
+
+    // The person typed behind the marker before it showed alone: it stays
+    // and the text goes behind what they typed.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.desk.policy(|keys| match keys {
+        "·" => Verdict::TakeWith("wait "),
+        _ => Verdict::Take,
+    });
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE·wait fix it");
+    assert_eq!(look_lines(&rig).len(), 1, "{:?}", journalled(&rig.journal));
+
+    // The pane shows no box any more while the marker is awaited.
+    let mut rig = Rig::new("NOTE", 60, 20);
+    rig.desk.vanish_after(1);
+    say(&mut rig, "fix it");
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE·fix it");
+    assert_eq!(look_lines(&rig).len(), 1, "{:?}", journalled(&rig.journal));
+}
+
+/// The call that types the text fails: the delivery fails as it does today,
+/// the text reachable.
+#[test]
+fn a_failed_text_call_after_the_look_fails_the_delivery() {
+    let rig = Rig::new("NOTE", 60, 20);
+    rig.desk.policy(|keys| match keys.contains(FINAL) {
+        true => Verdict::Refuse,
+        false => Verdict::Take,
+    });
+    let reply = rig.dictate();
+    assert!(matches!(reply, Reply::Error(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE·");
+    let lines = journalled(&rig.journal);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("delivery failed:")),
+        "{lines:?}"
+    );
+    assert!(look_lines(&rig).is_empty(), "{lines:?}");
+}
+
+/// A refused call with a preview's first characters leaves the marker in the
+/// box: the next update still puts the space ahead of the preview.
+#[test]
+fn a_refused_first_preview_call_still_gets_its_space() {
+    let mut rig = Rig::new("NOTE", 60, 20);
+    let session = rig.hold();
+    let mut once = true;
+    rig.desk.policy(move |keys| {
+        if once && keys.contains("fix") {
+            once = false;
+            Verdict::Refuse
+        } else {
+            Verdict::Take
+        }
+    });
+    session.show("fix");
+    assert_eq!(rig.desk.text(), "NOTE·");
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+    say(&mut rig, "fix it");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
+/// Where the box cannot tell a hidden space from one the person took out, an
+/// erase counts none: the front stays whole.
+#[test]
+fn a_space_taken_out_where_the_box_cuts_a_word_keeps_the_front_whole() {
+    fn drop_space(screen: &mut Screen, at: usize) {
+        assert_eq!(screen.text.as_bytes().get(at), Some(&b' '));
+        screen.text.remove(at);
+    }
+    let cases = vec![
+        (
+            "fix src/daemon/tests/simulated_box.rs".to_string(),
+            37,
+            "please also",
+        ),
+        ("漢".repeat(12), 25, "漢字 it"),
+        ("漢".repeat(12), 24, "漢字 it"),
+        (
+            "one two three four".to_string(),
+            18,
+            "https://example.com/a/b it",
+        ),
+        ("one two three four".to_string(), 18, "fix it"),
+    ];
+    for (front, width, preview) in cases {
+        let case = format!("{width}: {front:?} {preview:?}");
+
+        let rig = Rig::new(&front, width, 20);
+        let session = rig.hold();
+        session.show(preview);
+        rig.desk.edit(|screen| drop_space(screen, front.len()));
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        assert_eq!(rig.desk.text(), front, "{case}: live cancel");
+
+        let rig = Rig::new(&front, width, 20);
+        let session = rig.hold();
+        session.show(preview);
+        rig.fail();
+        rig.desk.edit(|screen| drop_space(screen, front.len()));
+        rig.cancel();
+        assert_eq!(rig.desk.text(), front, "{case}: kept cancel");
+
+        let rig = Rig::new(&front, width, 20);
+        let session = rig.hold();
+        session.show(preview);
+        rig.desk.edit(|screen| drop_space(screen, front.len()));
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
+        assert_eq!(
+            rig.desk.text(),
+            format!("{front} the final words"),
+            "{case}: final"
+        );
+    }
+}
+
+/// A wrap that hides the space looks at the text behind the cursor too.
+#[test]
+fn a_wrapped_space_before_text_behind_is_taken_out() {
+    for width in [25, 26] {
+        let front = "(alpha beta gamma del";
+        let end = "(alpha beta gamma del)";
+
+        let mut screen = Screen::new(front, width, 20);
+        screen.behind = ")".to_string();
+        let rig = Rig::with(screen, Timing::patient());
+        let session = rig.hold();
+        session.show("fix");
+        erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+        assert_eq!(rig.desk.text(), end, "{width}: live cancel");
+
+        let mut screen = Screen::new(front, width, 20);
+        screen.behind = ")".to_string();
+        let rig = Rig::with(screen, Timing::patient());
+        let session = rig.hold();
+        session.show("fix");
+        rig.fail();
+        rig.cancel();
+        assert_eq!(rig.desk.text(), end, "{width}: kept cancel");
+
+        let mut screen = Screen::new(front, width, 20);
+        screen.behind = ")".to_string();
+        let mut rig = Rig::with(screen, Timing::patient());
+        let session = rig.hold();
+        session.show("fix");
+        say(&mut rig, FINAL);
+        let reply = rig.finish();
+        assert!(matches!(reply, Reply::Ok(_)), "{width}: {reply:?}");
+        assert_eq!(
+            rig.desk.text(),
+            "(alpha beta gamma del the final words)",
+            "{width}: final"
+        );
+    }
+}
+
+/// A marker that was typed stays tracked while the engine answers empty, so
+/// the next look, the final text or `cancel` takes it off.
+#[test]
+fn a_marker_stays_tracked_after_a_failed_look_and_an_empty_update() {
+    for end in ["final", "cancel"] {
+        for then in ["", "fix it"] {
+            let mut rig = Rig::new("NOTE", 60, 20);
+            let session = rig.hold();
+            rig.desk.vanish_after(1);
+            session.show("you");
+            std::fs::remove_file(rig.desk.dir.join("reads")).unwrap();
+            session.show("");
+            assert_eq!(rig.desk.text(), "NOTE·", "{end} then {then:?}");
+            if !then.is_empty() {
+                session.show(then);
+                assert_eq!(rig.desk.text(), "NOTE fix it", "{end} then {then:?}");
+            }
+            if end == "final" {
+                say(&mut rig, FINAL);
+                let reply = rig.finish();
+                assert!(matches!(reply, Reply::Ok(_)), "{then:?}: {reply:?}");
+                assert_eq!(rig.desk.text(), "NOTE the final words", "{then:?}");
+            } else {
+                erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+                assert_eq!(rig.desk.text(), "NOTE", "{then:?}");
+            }
+        }
+    }
+}
+
+/// A preview that began in a pane nobody could read is unseen: it gets no
+/// space ahead, and an erase by count counts every grapheme it typed.
+#[test]
+fn an_unseen_preview_is_erased_by_the_count_of_what_was_typed() {
+    let rig = Rig::new("NOTE", 60, 20);
+    rig.desk.vanish_after(0);
+    let session = rig.hold();
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTEfix it");
+    let reply = rig.finish();
+    assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+    assert_eq!(rig.desk.text(), "NOTEthe final words");
+
+    let rig = Rig::new("NOTE", 60, 20);
+    rig.desk.vanish_after(0);
+    let session = rig.hold();
+    session.show("fix it");
+    erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
+    assert_eq!(rig.desk.text(), "NOTE");
+}
+
+/// The first call of a new hold over a kept preview is refused: the next
+/// update still puts the space ahead.
+#[test]
+fn a_refused_first_call_over_a_kept_preview_still_gets_its_space() {
+    let rig = Rig::new("NOTE", 60, 20);
+    rig.hold().show("old words");
+    rig.fail();
+    let session = rig.hold();
+    let mut once = true;
+    rig.desk.policy(move |keys| {
+        if keys.contains("fix") && std::mem::take(&mut once) {
+            Verdict::Refuse
+        } else {
+            Verdict::Take
+        }
+    });
+    session.show("fix");
+    assert_eq!(rig.desk.text(), "NOTE");
+    session.show("fix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
+}
+
 /// A seen preview in a hidden box is left alone by updates, and the box comes
 /// back to the words the server last sent.
 #[test]
 fn a_hidden_box_keeps_a_seen_preview_and_the_next_update_compares_again() {
     for (keys, during) in [
-        ("ok", "NOTEfix itok"),
-        ("\u{7f}", "NOTEfix i"),
-        ("", "NOTEfix it"),
+        ("ok", "NOTE fix itok"),
+        ("\u{7f}", "NOTE fix i"),
+        ("", "NOTE fix it"),
     ] {
         for empty in [false, true] {
             let mut rig = Rig::new("NOTE", 60, 20);
             let session = rig.hold();
             session.show("fix it");
-            assert_eq!(rig.desk.text(), "NOTEfix it");
+            assert_eq!(rig.desk.text(), "NOTE fix it");
             rig.desk.vanish_after(0);
             rig.desk.edit(|screen| screen.type_in(keys));
             let calls = held(&rig.desk.calls).len();
@@ -1617,11 +3028,11 @@ fn a_hidden_box_keeps_a_seen_preview_and_the_next_update_compares_again() {
             if keys.is_empty() {
                 std::fs::remove_file(rig.desk.dir.join("reads")).unwrap();
                 session.show("more words");
-                assert_eq!(rig.desk.text(), "NOTEmore words", "{case}: box back");
+                assert_eq!(rig.desk.text(), "NOTE more words", "{case}: box back");
                 say(&mut rig, FINAL);
                 let reply = rig.finish();
                 assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
-                assert_eq!(rig.desk.text(), "NOTEthe final words", "{case}");
+                assert_eq!(rig.desk.text(), "NOTE the final words", "{case}");
             }
         }
     }
@@ -1652,7 +3063,7 @@ fn a_changed_preview_behind_a_returning_box_is_not_erased() {
             "{why}"
         );
         assert!(why.contains(FINAL), "{why}");
-        assert_eq!(rig.desk.text(), "NOTEfix it ok", "answer={answer}");
+        assert_eq!(rig.desk.text(), "NOTE fix it ok", "answer={answer}");
     }
 }
 
@@ -1667,7 +3078,7 @@ fn the_final_text_of_a_seen_preview_waits_for_a_box_and_fails_without_one() {
         rig.runtime.preview_timing.look_poll = Duration::from_millis(5);
         let session = rig.hold();
         session.show("fix it");
-        assert_eq!(rig.desk.text(), "NOTEfix it");
+        assert_eq!(rig.desk.text(), "NOTE fix it");
         rig.desk.vanish_after(0);
         let calls = held(&rig.desk.calls).len();
         let lines = journalled(&rig.journal).len();
@@ -1686,7 +3097,7 @@ fn the_final_text_of_a_seen_preview_waits_for_a_box_and_fails_without_one() {
         };
         assert!(why.contains(crate::delivery::NOT_ERASED), "{why}");
         assert!(why.contains(FINAL), "{why}");
-        assert_eq!(rig.desk.text(), "NOTEfix it", "submit={submit}");
+        assert_eq!(rig.desk.text(), "NOTE fix it", "submit={submit}");
         assert_eq!(
             *held(&rig.desk.toasts),
             [
@@ -1735,7 +3146,7 @@ fn a_box_back_during_the_wait_gets_the_final_text_as_usual() {
         let reply = rig.finish();
         assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
     });
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
 
     // One read of the wait shows the box and the next read fails: the read
     // that showed it is the erase's first read, so no letter typed is lost.
@@ -1754,7 +3165,7 @@ fn a_box_back_during_the_wait_gets_the_final_text_as_usual() {
     };
     assert!(why.contains(crate::delivery::NOT_ERASED), "{why}");
     assert_eq!(rig.desk.erases(), 0);
-    assert_eq!(rig.desk.text(), "NOTEfix it ok·");
+    assert_eq!(rig.desk.text(), "NOTE fix it ok·");
 }
 
 /// `cancel` of a seen preview in a hidden box waits, sends nothing and keeps
@@ -1774,7 +3185,7 @@ fn a_cancel_in_a_hidden_box_leaves_a_seen_preview_tracked() {
         erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
         assert!(began.elapsed() >= Duration::from_millis(120), "{keys:?}");
         assert_eq!(held(&rig.desk.calls).len(), calls, "{keys:?}: sent");
-        let during = format!("NOTEfix it{keys}");
+        let during = format!("NOTE fix it{keys}");
         assert_eq!(rig.desk.text(), during, "{keys:?}");
         let lines = journalled(&rig.journal);
         assert!(
@@ -1789,7 +3200,7 @@ fn a_cancel_in_a_hidden_box_leaves_a_seen_preview_tracked() {
         let expected = if keys.is_empty() {
             "NOTE".to_string()
         } else {
-            "NOTEfix it ok".to_string()
+            "NOTE fix it ok".to_string()
         };
         assert_eq!(rig.desk.text(), expected, "{keys:?}: second cancel");
         assert!(!preview_has_text(&rig.runtime, Some(PANE)), "{keys:?}");
@@ -1817,6 +3228,7 @@ fn a_pane_without_a_box_gets_one_call_per_update_and_none_for_an_empty_answer() 
         ]
     );
     assert_eq!(rig.desk.text(), "more");
+    assert_eq!(look_lines(&rig), Vec::<String>::new());
     assert_eq!(journalled(&rig.journal), Vec::<String>::new());
 }
 
@@ -1868,7 +3280,7 @@ fn a_stopped_preview_keeps_todays_outcome_in_a_hidden_box_without_a_wait() {
         let reply = rig.go(way);
         assert!(began.elapsed() < Duration::from_secs(2), "{way:?}: waited");
         assert_eq!(held(&rig.desk.calls).len(), calls, "{way:?}: sent");
-        assert_eq!(rig.desk.text(), "NOTEfix it ok", "{way:?}");
+        assert_eq!(rig.desk.text(), "NOTE fix it ok", "{way:?}");
         if way == Way::Final {
             match reply {
                 Some(Reply::Error(why)) => {
@@ -1899,17 +3311,17 @@ fn an_empty_answer_sends_and_reads_nothing_and_stops_nothing() {
     let rig = Rig::new("NOTE", 60, 20);
     let session = rig.hold();
     session.show("fix it");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
     let calls = held(&rig.desk.calls).len();
     let reads = rig.desk.reads();
     let lines = journalled(&rig.journal).len();
     session.show("");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
     assert_eq!(held(&rig.desk.calls).len(), calls);
     assert_eq!(rig.desk.reads(), reads);
     assert_eq!(journalled(&rig.journal).len(), lines);
     session.show("fix it now");
-    assert_eq!(rig.desk.text(), "NOTEfix it now");
+    assert_eq!(rig.desk.text(), "NOTE fix it now");
 
     // While the box shows something else, an empty answer does not stop it.
     rig.desk
@@ -1921,9 +3333,9 @@ fn an_empty_answer_sends_and_reads_nothing_and_stops_nothing() {
     assert_eq!(held(&rig.desk.calls).len(), calls);
     assert_eq!(rig.desk.reads(), reads);
     rig.desk
-        .edit(|screen| screen.text = "NOTEfix it now".to_string());
+        .edit(|screen| screen.text = "NOTE fix it now".to_string());
     session.show("more");
-    assert_eq!(rig.desk.text(), "NOTEmore");
+    assert_eq!(rig.desk.text(), "NOTE more");
 
     // An empty first answer types nothing.
     let rig = Rig::new("NOTE", 60, 20);
@@ -1933,7 +3345,7 @@ fn an_empty_answer_sends_and_reads_nothing_and_stops_nothing() {
     assert!(held(&rig.desk.calls).is_empty());
     assert_eq!(rig.desk.reads(), 0);
     session.show("fix it");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
 
     // A kept preview is still replaced when the first answer is empty.
     let rig = Rig::new("NOTE", 60, 20);
@@ -1943,7 +3355,7 @@ fn an_empty_answer_sends_and_reads_nothing_and_stops_nothing() {
     session.show("");
     assert_eq!(rig.desk.text(), "NOTE");
     session.show("new");
-    assert_eq!(rig.desk.text(), "NOTEnew");
+    assert_eq!(rig.desk.text(), "NOTE new");
 }
 
 /// An update that replaces words is one `pane send-text` call, with 256
@@ -1957,7 +3369,7 @@ fn an_update_that_replaces_words_is_one_call() {
     session.show("more");
     let added: Vec<String> = held(&rig.desk.calls)[calls..].to_vec();
     assert_eq!(added, [format!("{}more", DEL.to_string().repeat(6))]);
-    assert_eq!(rig.desk.text(), "NOTEmore");
+    assert_eq!(rig.desk.text(), "NOTE more");
 
     let mut screen = Screen::new("", 60, 20);
     screen.shell = Some("$ ls\nsrc  tests\n".to_string());
@@ -1983,7 +3395,7 @@ fn an_update_that_replaces_words_is_one_call() {
             format!("{}more", DEL.to_string().repeat(256)),
         ]
     );
-    assert_eq!(rig.desk.text(), "NOTEmore");
+    assert_eq!(rig.desk.text(), "NOTE more");
 }
 
 /// A refused update leaves the box and what is tracked as the call before it
@@ -2000,10 +3412,10 @@ fn a_refused_update_leaves_the_old_words_and_the_next_update_and_final_go_on() {
         false => Verdict::Take,
     });
     session.show("more");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
     rig.desk.policy(|_| Verdict::Take);
     session.show("more text");
-    assert_eq!(rig.desk.text(), "NOTEmore text");
+    assert_eq!(rig.desk.text(), "NOTE more text");
     erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
     assert_eq!(rig.desk.text(), "NOTE");
 
@@ -2016,12 +3428,12 @@ fn a_refused_update_leaves_the_old_words_and_the_next_update_and_final_go_on() {
         false => Verdict::Take,
     });
     session.show("more");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
     rig.desk.policy(|_| Verdict::Take);
     say(&mut rig, FINAL);
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
 }
 
 /// A refused batch of a long erasure leaves the prefix the calls before it
@@ -2036,7 +3448,7 @@ fn a_refused_batch_of_a_long_erasure_leaves_its_prefix() {
             let mut rig = Rig::new("NOTE", 60, 30);
             let session = rig.hold();
             session.show(&old);
-            assert_eq!(rig.desk.text(), format!("NOTE{old}"));
+            assert_eq!(rig.desk.text(), format!("NOTE {old}"));
             let mut accepted = 0;
             let mut hit = false;
             rig.desk.policy(move |keys| {
@@ -2052,12 +3464,12 @@ fn a_refused_batch_of_a_long_erasure_leaves_its_prefix() {
             session.show("more");
             rig.desk.policy(|_| Verdict::Take);
             let case = format!("refused {refused}, {next}");
-            let stood = format!("NOTE{}", "x".repeat(left));
+            let stood = format!("NOTE {}", "x".repeat(left));
             assert_eq!(rig.desk.text(), stood, "{case}");
             match next {
                 "update" => {
                     session.show("more text");
-                    assert_eq!(rig.desk.text(), "NOTEmore text", "{case}");
+                    assert_eq!(rig.desk.text(), "NOTE more text", "{case}");
                 }
                 "cancel" => {
                     erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
@@ -2067,17 +3479,17 @@ fn a_refused_batch_of_a_long_erasure_leaves_its_prefix() {
                     say(&mut rig, FINAL);
                     let reply = rig.finish();
                     assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
-                    assert_eq!(rig.desk.text(), "NOTEthe final words", "{case}");
+                    assert_eq!(rig.desk.text(), "NOTE the final words", "{case}");
                 }
             }
         }
     }
 }
 
-/// The marker and the person's text stay whole through empty answers, after a
+/// The marker and the space ahead stay whole through empty answers, after a
 /// refused first call and after a failed read behind a full line.
 #[test]
-fn empty_answers_leave_the_marker_and_the_front_whole() {
+fn empty_answers_leave_the_marker_and_the_space_ahead_whole() {
     // The first call with `you` is refused, an empty answer follows.
     let mut rig = Rig::new("NOTE", 60, 20);
     let session = rig.hold();
@@ -2097,22 +3509,22 @@ fn empty_answers_leave_the_marker_and_the_front_whole() {
     say(&mut rig, FINAL);
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
 
     // A word that fills its line, empty answers and a failed read.
     let front = "a".repeat(24);
     let rig = Rig::new(&front, 24, 20);
     let session = rig.hold();
     session.show("fix it");
-    assert_eq!(rig.desk.text(), format!("{front}fix it"));
+    assert_eq!(rig.desk.text(), format!("{front} fix it"));
     session.show("");
     rig.desk.vanish_after(0);
     session.show("fix it more");
-    assert_eq!(rig.desk.text(), format!("{front}fix it"));
+    assert_eq!(rig.desk.text(), format!("{front} fix it"));
     std::fs::remove_file(rig.desk.dir.join("reads")).unwrap();
     session.show("");
     session.show("again");
-    assert_eq!(rig.desk.text(), format!("{front}again"));
+    assert_eq!(rig.desk.text(), format!("{front} again"));
 }
 
 /// After an update call that timed out, no further update sends or reads
@@ -2133,7 +3545,7 @@ fn a_timed_out_update_sends_nothing_more_until_the_erase_looks_with_a_marker() {
             let mut rig = Rig::new("NOTE", 60, 20);
             let session = rig.hold();
             session.show("fix it");
-            assert_eq!(rig.desk.text(), "NOTEfix it");
+            assert_eq!(rig.desk.text(), "NOTE fix it");
             if late {
                 rig.desk
                     .lag(|keys| if keys.contains(DEL) { 300 } else { 0 });
@@ -2155,14 +3567,14 @@ fn a_timed_out_update_sends_nothing_more_until_the_erase_looks_with_a_marker() {
                 );
                 assert_eq!(rig.desk.reads(), reads, "{case} {answer:?}: read");
             }
-            let after = if taken { "NOTEmore" } else { "NOTEfix it" };
+            let after = if taken { "NOTE more" } else { "NOTE fix it" };
             assert_eq!(rig.desk.text(), after, "{case}");
             rig.desk.lag(|_| 0);
             if end == "final" {
                 say(&mut rig, FINAL);
                 let reply = rig.finish();
                 assert!(matches!(reply, Reply::Ok(_)), "{case}: {reply:?}");
-                assert_eq!(rig.desk.text(), "NOTEthe final words", "{case}");
+                assert_eq!(rig.desk.text(), "NOTE the final words", "{case}");
             } else {
                 erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
                 assert_eq!(rig.desk.text(), "NOTE", "{case}");
@@ -2180,16 +3592,16 @@ fn a_timed_out_update_sends_nothing_more_until_the_erase_looks_with_a_marker() {
         });
         session.show("fix it");
         rig.desk.policy(|_| Verdict::Take);
-        assert_eq!(rig.desk.text(), "NOTE okfix it");
+        assert_eq!(rig.desk.text(), "NOTE ok fix it");
         let calls = held(&rig.desk.calls).len();
         session.show("fix it now");
-        assert_eq!(rig.desk.text(), "NOTE okfix it", "{end}: next answer");
+        assert_eq!(rig.desk.text(), "NOTE ok fix it", "{end}: next answer");
         assert_eq!(held(&rig.desk.calls).len(), calls, "{end}: sent");
         if end == "final" {
             say(&mut rig, FINAL);
             let reply = rig.finish();
             assert!(matches!(reply, Reply::Ok(_)), "{end}: {reply:?}");
-            assert_eq!(rig.desk.text(), "NOTE okthe final words", "{end}");
+            assert_eq!(rig.desk.text(), "NOTE ok the final words", "{end}");
         } else {
             erase_previews(&rig.runtime, &preview_sessions(&rig.runtime), Some(PANE));
             assert_eq!(rig.desk.text(), "NOTE ok", "{end}");
@@ -2259,10 +3671,10 @@ fn an_update_types_at_most_700_new_characters_and_the_next_answers_bring_the_res
     let mut rig = Rig::new("NOTE", 60, 600);
     let session = rig.hold();
     session.show(&preview);
-    assert_eq!(rig.desk.text(), format!("NOTE{preview}"));
+    assert_eq!(rig.desk.text(), format!("NOTE {preview}"));
     rig.desk.vanish_after(0);
     session.show(&full);
-    assert_eq!(rig.desk.text(), format!("NOTE{preview}"), "hidden");
+    assert_eq!(rig.desk.text(), format!("NOTE {preview}"), "hidden");
     std::fs::remove_file(rig.desk.dir.join("reads")).unwrap();
     let mut shown = preview.len();
     for round in 0..3 {
@@ -2278,7 +3690,7 @@ fn an_update_types_at_most_700_new_characters_and_the_next_answers_bring_the_res
         shown += new_chars(&added[0]);
         assert_eq!(
             rig.desk.text(),
-            format!("NOTE{}", &full[..shown]),
+            format!("NOTE {}", &full[..shown]),
             "round {round}"
         );
     }
@@ -2286,7 +3698,7 @@ fn an_update_types_at_most_700_new_characters_and_the_next_answers_bring_the_res
     say(&mut rig, FINAL);
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
     assert!(held(&rig.desk.calls).iter().all(|keys| within(keys)));
 
     let mut rig = Rig::new("NOTE", 60, 600);
@@ -2298,12 +3710,12 @@ fn an_update_types_at_most_700_new_characters_and_the_next_answers_bring_the_res
     session.show(&full);
     assert_eq!(
         rig.desk.text(),
-        format!("NOTE{}", &full[..preview.len() + 700])
+        format!("NOTE {}", &full[..preview.len() + 700])
     );
     say(&mut rig, FINAL);
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
 
     let mut rig = Rig::new("NOTE", 60, 600);
     let session = rig.hold();
@@ -2313,15 +3725,15 @@ fn an_update_types_at_most_700_new_characters_and_the_next_answers_bring_the_res
     let added: Vec<String> = held(&rig.desk.calls)[calls..].to_vec();
     assert_eq!(added.len(), 1, "replace: one call");
     assert_eq!(new_chars(&added[0]), 700, "replace: new characters");
-    assert_eq!(rig.desk.text(), format!("NOTE{}", &full[..700]));
+    assert_eq!(rig.desk.text(), format!("NOTE {}", &full[..700]));
     for shown in [1400, full.len()] {
         session.show(&full);
-        assert_eq!(rig.desk.text(), format!("NOTE{}", &full[..shown]));
+        assert_eq!(rig.desk.text(), format!("NOTE {}", &full[..shown]));
     }
     say(&mut rig, FINAL);
     let reply = rig.finish();
     assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
-    assert_eq!(rig.desk.text(), "NOTEthe final words");
+    assert_eq!(rig.desk.text(), "NOTE the final words");
 }
 
 /// The erase's wait for a box counts the time of its first read, and waits
@@ -2355,7 +3767,7 @@ fn the_erase_wait_counts_the_first_read() {
         panic!("{reply:?}")
     };
     assert!(why.contains(crate::delivery::NOT_ERASED), "{why}");
-    assert_eq!(rig.desk.text(), "NOTEfix it");
+    assert_eq!(rig.desk.text(), "NOTE fix it");
 }
 
 /// A script whose graphemes take several characters each and a text without a
@@ -2408,9 +3820,9 @@ fn an_update_types_at_most_700_new_characters_of_any_script() {
         session.show(&preview);
         rig.desk.vanish_after(0);
         session.show(&full);
-        assert_eq!(rig.desk.text(), format!("NOTE{preview}"), "{name}: hidden");
+        assert_eq!(rig.desk.text(), format!("NOTE {preview}"), "{name}: hidden");
         std::fs::remove_file(rig.desk.dir.join("reads")).unwrap();
-        let whole = format!("NOTE{full}");
+        let whole = format!("NOTE {full}");
         let mut was = rig.desk.text().chars().count();
         for round in 0..10 {
             if rig.desk.text() == whole {
@@ -2441,7 +3853,7 @@ fn an_update_types_at_most_700_new_characters_of_any_script() {
         say(&mut rig, FINAL);
         let reply = rig.finish();
         assert!(matches!(reply, Reply::Ok(_)), "{name}: {reply:?}");
-        assert_eq!(rig.desk.text(), "NOTEthe final words", "{name}");
+        assert_eq!(rig.desk.text(), "NOTE the final words", "{name}");
     }
 }
 

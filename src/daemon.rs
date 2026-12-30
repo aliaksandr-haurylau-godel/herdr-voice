@@ -1644,10 +1644,13 @@ fn transcribe_take(
     // thread. The pane stays held until the text is in, so nothing of another
     // take or a `cancel` lands in between.
     let preview = preview_to_erase(runtime, &take.target);
-    let mut pane = preview
+    let session = preview
         .as_ref()
-        .map(|(session, _)| session.deliverer.hold());
-    if let (Some((session, live)), Some(held)) = (&preview, &mut pane) {
+        .map(|(session, _)| std::sync::Arc::clone(session))
+        .or_else(|| preview_session(runtime, &take.target));
+    let mut pane = session.as_ref().map(|session| session.deliverer.hold());
+    let ahead = if let (Some((session, live)), Some(held)) = (&preview, &mut pane) {
+        let had_text = held.has_text();
         let failure = session
             .erase_before_delivery(held, *live)
             // A changed box costs a take without text nothing.
@@ -1657,9 +1660,17 @@ fn transcribe_take(
             let body = failure.toast_body(&take.target.replace('\n', " "));
             return final_delivery_failed(runtime, take, &text, failure.reason(), &body);
         }
-    }
+        match held.front_space {
+            Some(space) => crate::delivery::Ahead::Front { space },
+            None if had_text => crate::delivery::Ahead::Unread,
+            None => crate::delivery::Ahead::Look,
+        }
+    } else {
+        crate::delivery::Ahead::Look
+    };
 
     let read_box = || crate::delivery::read_box(&take.target, &runtime.herdr_binary).ok();
+    let report = |line: &str| runtime.journal.write(line);
     let delivered = crate::delivery::deliver(
         runtime.deliverer.as_ref(),
         runtime.delivery_settings.submit,
@@ -1670,6 +1681,8 @@ fn transcribe_take(
             read_box: &read_box,
             behind: pane.as_ref().map_or("", |pane| pane.behind.as_str()),
             timing: runtime.preview_timing,
+            ahead,
+            report: &report,
         },
     );
     drop(pane);

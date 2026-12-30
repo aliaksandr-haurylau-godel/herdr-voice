@@ -31,6 +31,7 @@ serde_json = "1"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 toml = "1"
 unicode-segmentation = "1"
+unicode-width = "0.2"
 ureq = { version = "2", features = ["json"] }
 
 # Metal must be enabled on every candle crate, not only candle-core: the fused

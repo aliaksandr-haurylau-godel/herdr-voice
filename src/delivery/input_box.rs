@@ -6,6 +6,7 @@
 //! is always given with its letters composed.
 
 use icu_normalizer::ComposingNormalizerBorrowed;
+use unicode_width::UnicodeWidthStr;
 
 /// So many characters in a row of a preview prove that some of it is left.
 const TELLING: usize = 24;
@@ -24,7 +25,7 @@ pub(crate) struct InputBox {
     /// Its beginning is out of sight.
     pub(crate) scrolled: bool,
     /// The columns of a line.
-    width: usize,
+    pub(crate) width: usize,
     /// What follows right behind `text`, when that is a part of the box.
     next: String,
 }
@@ -248,7 +249,12 @@ impl InputBox {
         let preview = preview.trim_end();
         let shown = &self.text[start..end];
         let hidden = last_chars(preview, bare(shown).chars().count());
-        let mut found = preview[..hidden].to_string();
+        let lead = &preview[..hidden];
+        let mut found = if lead.chars().any(|c| !c.is_whitespace()) {
+            lead.to_string()
+        } else {
+            self.lead_shown(start, &preview[hidden..], lead, sure)
+        };
         let (mut own, mut seen) = (&preview[hidden..], shown);
         while let Some(c) = seen.chars().next() {
             found.push(c);
@@ -291,20 +297,146 @@ impl InputBox {
         found
     }
 
+    /// The whitespace `preview` begins with, as the box shows it ahead of
+    /// `start`: the space it shows, or one a wrap hides there. Nothing when
+    /// the box shows something else, because counting one it does not show
+    /// would take a letter of the person's. At a break where the box may have
+    /// cut a word, a hidden space and one the person took out look the same,
+    /// and a count that has to be `sure` takes none.
+    fn lead_shown(&self, start: usize, rest: &str, lead: &str, sure: bool) -> String {
+        if lead.is_empty() {
+            return String::new();
+        }
+        let before = &self.text[..start];
+        // The space's place scrolled out of sight: it counts as it was typed,
+        // like every other part of the preview nobody can see.
+        if self.scrolled && before.is_empty() {
+            return lead.to_string();
+        }
+        let spaces = before.chars().rev().take_while(|&c| c == ' ').count();
+        if spaces > 0 {
+            let count = spaces.min(lead.chars().filter(|&c| c == ' ').count());
+            return " ".repeat(count);
+        }
+        if before.ends_with('\n') && lead.contains(' ') {
+            let count = lead.chars().filter(|&c| c == ' ').count();
+            // One word may go on behind the break: a hidden space and one the
+            // person took out look the same.
+            if self.cuts_at(start - 1, rest) {
+                return if sure {
+                    String::new()
+                } else {
+                    " ".repeat(count)
+                };
+            }
+            if self.wraps_at(start, rest) {
+                return " ".repeat(count);
+            }
+        }
+        String::new()
+    }
+
+    /// The line of the box that ends at the break just before `start`.
+    fn line_before(&self, start: usize) -> &str {
+        let before = &self.text[..start];
+        before
+            .strip_suffix('\n')
+            .unwrap_or(before)
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+    }
+
+    /// Whether the word that begins with `rest`, with what stands right behind
+    /// it, does not fit behind the line above: a wrap hides the space there.
+    fn wraps_at(&self, start: usize, rest: &str) -> bool {
+        let rest = format!("{rest}{}", self.next);
+        let word = rest.split_whitespace().next().unwrap_or_default();
+        columns(self.line_before(start)) + 1 + columns(word) > self.width
+    }
+
     /// Whether the line that ends at `at` may end inside a word that goes on
     /// with `rest`: a word longer than a line is cut where the line is full.
     /// Then no space stood there, and to count one would erase too much.
     fn cuts_at(&self, at: usize, rest: &str) -> bool {
-        // The most columns a text takes: no letter before the Hangul block takes two.
-        let columns =
-            |text: &str| -> usize { text.chars().map(|c| 1 + usize::from(c >= '\u{1100}')).sum() };
         let line = self.text[..at].rsplit('\n').next().unwrap_or_default();
         let word = line.rsplit(' ').next().unwrap_or_default();
         let rest = format!("{rest}{}", self.next);
         let next = rest.split_whitespace().next().unwrap_or_default();
         // A space that the line before took no room for takes a column here.
-        columns(line) + 2 >= self.width && columns(word) + columns(next) > self.width
+        columns_bound(line) + 2 >= self.width
+            && columns_bound(word) + columns_bound(next) > self.width
     }
+}
+
+/// The most columns a text takes: no letter before the Hangul block takes
+/// two. For the cut-word check, where too much is the safe direction.
+fn columns_bound(text: &str) -> usize {
+    text.chars().map(|c| 1 + usize::from(c >= '\u{1100}')).sum()
+}
+
+/// The columns `text` takes in the box's lines, as measured in Claude Code
+/// 2.1.358: 85 `中` and 85 `😀` fill 170, 170 `é` fill 170, and `…`, `—` and
+/// curly quotes take one.
+fn columns(text: &str) -> usize {
+    text.width()
+}
+
+/// The opening brackets and quotes that need no space behind them.
+const OPENING: &str = "([{“‘«‹„‚「『（［｛【〈《";
+
+/// Whether a dictation typed at a box whose text ahead is `front` needs one
+/// space ahead: it does unless the front is empty, ends in whitespace or an
+/// opening bracket or quote. `width` is the columns of one line, for a break
+/// that may hide a space: the line above is full to its last column with one
+/// single word as long as the line or longer.
+pub(crate) fn needs_space(front: &str, width: usize) -> bool {
+    let Some(last) = front.chars().next_back() else {
+        return false;
+    };
+    if last == '\n' {
+        let above = &front[..front.len() - 1];
+        let row = above.rsplit('\n').next().unwrap_or_default();
+        let word = !row.is_empty() && !row.chars().any(char::is_whitespace);
+        return word && columns(row) >= width;
+    }
+    if last.is_whitespace() || OPENING.contains(last) {
+        return false;
+    }
+    if matches!(last, '"' | '\'' | '`') {
+        return !quote_opens(&front[..front.len() - last.len_utf8()]);
+    }
+    true
+}
+
+/// Whether a straight quote or backtick behind `before` counts as opening: at
+/// the start of the front, behind whitespace, behind an opening bracket or
+/// quote, or behind another of these that counts as opening.
+fn quote_opens(before: &str) -> bool {
+    let Some(prev) = before.chars().next_back() else {
+        return true;
+    };
+    if prev.is_whitespace() || OPENING.contains(prev) {
+        return true;
+    }
+    matches!(prev, '"' | '\'' | '`') && quote_opens(&before[..before.len() - prev.len_utf8()])
+}
+
+/// The text ahead of a preview in `front`: what stands before the preview's
+/// first non-whitespace character, without the space the preview was given
+/// ahead of it. Where a wrap hid that space, the break goes with it.
+pub(crate) fn front_before(front: &str, found: &str) -> String {
+    let start = last_chars(front, bare(found).chars().count());
+    let ahead = &front[..start];
+    if found.starts_with(' ') {
+        if let Some(rest) = ahead.strip_suffix(' ') {
+            return rest.to_string();
+        }
+        if let Some(rest) = ahead.strip_suffix('\n') {
+            return rest.to_string();
+        }
+    }
+    ahead.to_string()
 }
 
 /// What stands on either side of a preview.
