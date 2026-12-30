@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 pub(crate) const KEEP: usize = 50;
 
 /// What the rewrite stage did with the transcript. Five outcomes, because four
-/// different things all deliver the transcript unchanged and a record that
-/// cannot tell them apart is the defect issue #84 describes.
+/// different things all deliver the transcript without a rewrite engine's text
+/// and a record that cannot tell them apart is the defect issue #84 describes.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rewrite {
     /// The engine ran and returned this.
@@ -39,7 +39,9 @@ pub enum Rewrite {
 /// There is no timestamp field: the take's name begins with unix milliseconds and
 /// the file's own modification time says it again, so a third copy would be a
 /// third thing that can disagree. There is no delivered-text field either: the
-/// delivered text is `Ran`'s text, or the transcript in every other case.
+/// delivered text is `Ran`'s text, or the transcript after the sentence-case
+/// pass in every other case (the raw transcript when `[rewrite] sentence_case`
+/// is off).
 pub fn document(take: &Path, transcript: &str, rewrite: &Rewrite) -> serde_json::Value {
     let rewrite = match rewrite {
         Rewrite::Ran { text } => serde_json::json!({ "ran": true, "text": text }),

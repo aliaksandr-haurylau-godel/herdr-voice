@@ -68,6 +68,73 @@ impl Sink {
     }
 }
 
+/// A read-only view of the samples a take has recorded so far, for reading a
+/// time range of them while the take is still open.
+///
+/// A clone of the sink and the format the device was opened at. Reading copies
+/// only the requested frames under the sink's lock and converts them after
+/// releasing it, so the callback that delivers samples never waits on a
+/// request.
+#[derive(Clone)]
+pub(crate) struct Snapshot {
+    sink: Sink,
+    format: Format,
+}
+
+impl Snapshot {
+    pub(crate) fn new(sink: Sink, format: Format) -> Self {
+        Self { sink, format }
+    }
+
+    /// How many milliseconds of audio the take holds so far.
+    pub(crate) fn recorded_ms(&self) -> u64 {
+        let Ok(samples) = self.sink.samples.lock() else {
+            return 0;
+        };
+        let channels = usize::from(self.format.channels.max(1));
+        ms_of(samples.len() / channels, self.format.rate)
+    }
+
+    /// 16 kHz mono samples for the take's `[from_ms, to_ms)` range. A range
+    /// past what the take holds ends at the recorded edge; a range starting
+    /// past the edge is empty.
+    pub(crate) fn range(&self, from_ms: u64, to_ms: u64) -> Result<Vec<f32>, String> {
+        let channels = usize::from(self.format.channels.max(1));
+        let raw = {
+            let samples = self
+                .sink
+                .samples
+                .lock()
+                .map_err(|_| "the recording's samples are unavailable".to_string())?;
+            let frames = samples.len() / channels;
+            let start = frames_at(from_ms, self.format.rate).min(frames);
+            let end = frames_at(to_ms, self.format.rate).min(frames).max(start);
+            samples[start * channels..end * channels].to_vec()
+        };
+        let mono = resample::to_mono(&raw, self.format.channels);
+        resample::to_16k(&mono, self.format.rate).map_err(|e| e.to_string())
+    }
+}
+
+/// Frames covering `ms` milliseconds at `rate` samples a second, rounded down.
+fn frames_at(ms: u64, rate: u32) -> usize {
+    let frames = u128::from(ms).saturating_mul(u128::from(rate)) / 1_000;
+    usize::try_from(frames).unwrap_or(usize::MAX)
+}
+
+/// Milliseconds covered by `frames` frames at `rate` samples a second,
+/// rounded down.
+fn ms_of(frames: usize, rate: u32) -> u64 {
+    if rate == 0 {
+        return 0;
+    }
+    let ms = u128::try_from(frames)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(1_000)
+        / u128::from(rate);
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
 /// A device, or something standing in for one.
 pub trait Source {
     /// Open the input and start delivering into the sink.
@@ -188,6 +255,11 @@ enum Command {
         audio: Audio,
         reply: mpsc::Sender<()>,
     },
+    /// Hand back a view of the running take's samples, or `None` when no take
+    /// is running.
+    Snapshot {
+        reply: mpsc::Sender<Option<Snapshot>>,
+    },
 }
 
 /// The handle the daemon holds. The thread behind it lives as long as the daemon.
@@ -258,6 +330,12 @@ impl Recorder {
                         audio = next;
                         let _ = reply.send(());
                     }
+                    Command::Snapshot { reply } => {
+                        let view = running
+                            .as_ref()
+                            .map(|take| Snapshot::new(take.sink.clone(), take.format));
+                        drop(reply.send(view));
+                    }
                 }
             }
         });
@@ -322,6 +400,21 @@ impl Recorder {
             return Cancelled::NothingRunning;
         }
         answer.recv().unwrap_or(Cancelled::NothingRunning)
+    }
+
+    /// A view of the samples the take that is recording holds now, or `None`
+    /// when no take is running. Reads through the recorder thread's own state,
+    /// so it cannot disagree with `start` and `stop` about whether a take exists.
+    pub(crate) fn snapshot(&self) -> Option<Snapshot> {
+        let (reply, answer) = mpsc::channel();
+        let sent = self
+            .commands
+            .lock()
+            .map(|commands| commands.send(Command::Snapshot { reply }));
+        if !matches!(sent, Ok(Ok(()))) {
+            return None;
+        }
+        answer.recv().ok().flatten()
     }
 
     /// Hand the recorder new `[audio]` values, and wait until it has them. The
@@ -550,6 +643,52 @@ pub mod tests_support {
                 .map(|i| 0.3 * (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin())
                 .collect();
             sink.push(Event::Samples(samples));
+            Ok(Format {
+                rate: 48_000,
+                channels: 1,
+            })
+        }
+        fn stop(&mut self) {}
+    }
+
+    /// A device a test feeds by hand, so the audio edge moves when the test
+    /// says rather than with wall-clock time.
+    #[derive(Clone, Default)]
+    pub(crate) struct Feed {
+        sink: std::sync::Arc<std::sync::Mutex<Option<Sink>>>,
+    }
+
+    impl Feed {
+        /// Delivers `seconds` of a 440 Hz tone at 48 kHz mono to the take.
+        pub(crate) fn push_tone(&self, seconds: f32) {
+            let count = (48_000.0 * seconds) as usize;
+            let samples: Vec<f32> = (0..count)
+                .map(|i| 0.3 * (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin())
+                .collect();
+            self.push(Event::Samples(samples));
+        }
+
+        /// Delivers one event to the open take's sink, if there is one.
+        pub(crate) fn push(&self, event: Event) {
+            let sink = match self.sink.lock() {
+                Ok(held) => held.clone(),
+                Err(_) => None,
+            };
+            if let Some(sink) = sink {
+                sink.push(event);
+            }
+        }
+    }
+
+    /// A source the test feeds through its `Feed`: opens at 48 kHz mono and
+    /// delivers nothing on its own.
+    pub(crate) struct FedSource(pub(crate) Feed);
+
+    impl Source for FedSource {
+        fn start(&mut self, _device: Option<&str>, sink: Sink) -> Result<Format, String> {
+            if let Ok(mut held) = self.0.sink.lock() {
+                *held = Some(sink);
+            }
             Ok(Format {
                 rate: 48_000,
                 channels: 1,
@@ -1118,6 +1257,118 @@ mod tests {
         );
         assert_eq!(recorder.start("w1:p2", None, None, None), Started::Began);
         assert_eq!(recorder.cancel(), Cancelled::NothingRunning);
+    }
+
+    #[test]
+    fn a_snapshot_returns_the_requested_range_at_sixteen_kilohertz() {
+        // 16 kHz mono passes straight through, so every index is hand-computed:
+        // 0.2 s is 3200 samples, and 50 ms and 150 ms are samples 800 and 2400.
+        let sink = Sink::default();
+        let original: Vec<f32> = (0..3200).map(|i| i as f32 / 16_000.0).collect();
+        sink.push(Event::Samples(original.clone()));
+        let snapshot = Snapshot::new(
+            sink,
+            Format {
+                rate: 16_000,
+                channels: 1,
+            },
+        );
+        assert_eq!(snapshot.recorded_ms(), 200);
+        assert_eq!(
+            snapshot.range(50, 150).expect("a supported rate"),
+            original[800..2400].to_vec()
+        );
+        assert_eq!(
+            snapshot.range(0, 10_000).expect("clamped to the edge"),
+            original
+        );
+        assert_eq!(
+            snapshot.range(250, 260).expect("past the edge"),
+            Vec::<f32>::new()
+        );
+    }
+
+    #[test]
+    fn a_snapshot_converts_the_device_rate_and_channels_to_sixteen_kilohertz_mono() {
+        // 48 kHz mono: one millisecond is 48 frames and three output samples,
+        // so a second of audio is 16 000 samples and 2 s is 32 000.
+        let sink = Sink::default();
+        sink.push(Event::Samples(tone(0.3, 2.0)));
+        let snapshot = Snapshot::new(
+            sink,
+            Format {
+                rate: 48_000,
+                channels: 1,
+            },
+        );
+        assert_eq!(snapshot.recorded_ms(), 2_000);
+        assert_eq!(
+            snapshot.range(500, 1_500).expect("a supported rate").len(),
+            16_000
+        );
+        assert_eq!(snapshot.range(0, 1_000).expect("a second").len(), 16_000);
+
+        // 48 kHz stereo: two interleaved samples make one frame, so the same
+        // second is still 48 000 frames and 16 000 output samples.
+        let stereo = Sink::default();
+        let frames = 48_000usize;
+        let interleaved: Vec<f32> = (0..frames).flat_map(|_| [0.25, -0.25]).collect();
+        stereo.push(Event::Samples(interleaved));
+        let snapshot = Snapshot::new(
+            stereo,
+            Format {
+                rate: 48_000,
+                channels: 2,
+            },
+        );
+        assert_eq!(snapshot.recorded_ms(), 1_000);
+        let out = snapshot.range(0, 1_000).expect("a supported rate");
+        assert_eq!(out.len(), 16_000);
+        assert!(
+            out.iter().all(|s| s.abs() < 0.05),
+            "the two opposite channels average to silence"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_does_not_disturb_the_samples_the_take_stops_with() {
+        // Reading any amount of the take while it records
+        // leaves what the recorder drains at the end byte-for-byte equal.
+        let sink = Sink::default();
+        let samples = tone(0.3, 1.0);
+        sink.push(Event::Samples(samples.clone()));
+        let snapshot = Snapshot::new(
+            sink.clone(),
+            Format {
+                rate: 48_000,
+                channels: 1,
+            },
+        );
+        // One millisecond of audio is 16 samples at 16 kHz.
+        for (end_ms, samples) in [(200u64, 3_200usize), (600, 9_600), (1_000, 16_000)] {
+            assert_eq!(
+                snapshot.range(0, end_ms).expect("a supported rate").len(),
+                samples
+            );
+            assert_eq!(snapshot.recorded_ms(), 1_000);
+        }
+        assert_eq!(sink.take_samples(), samples);
+    }
+
+    #[test]
+    fn the_recorder_snapshot_is_some_while_a_take_runs_and_none_after() {
+        let (recorder, _) = recorder_with("snapshot-handle", vec![Event::Samples(tone(0.3, 0.1))]);
+        assert!(recorder.snapshot().is_none());
+        assert_eq!(recorder.start("w1:p2", None, None, None), Started::Began);
+        let snapshot = recorder.snapshot().expect("a view of the running take");
+        assert_eq!(snapshot.recorded_ms(), 100);
+        assert_eq!(
+            snapshot.range(0, 100).expect("a supported rate").len(),
+            1_600
+        );
+        let take = recorder.stop().expect("a take");
+        assert!(recorder.snapshot().is_none());
+        std::fs::remove_file(&take.path).expect("remove the take");
     }
 
     #[test]

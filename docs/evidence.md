@@ -3182,3 +3182,103 @@ The colour snippet in `docs/design.md`, section 6, now with `starts_with` rules 
 The same three points as the section above: how the marks look on screen to a person
 (the owner watched an earlier demonstration of the revision-1 forms, not these), real
 engines, and Linux and Windows.
+
+## The preview's request budget, for issue #125
+
+Measured on Linux (2026-12-21) against a local whisper.cpp `whisper-server` (Vulkan
+GPU, `large-v3-turbo` q8_0, `--beam-size 5`), the endpoint `[stt] engine = "http"`
+posts to. Request: the multipart form the `http` engine sends (`file` = 16 kHz mono
+WAV, `language`, `prompt`, `response_format = json`); clips cut from a real 4.1 s
+dictation take.
+
+| clip | `language` | Wall time | Runs |
+|---|---|---|---|
+| 4.1 s | `auto` | 0.20 s | 3 |
+| 4.1 s | `en` | 0.13 s | 2 |
+| 2.0 s | `auto` | 0.18 s | 2 |
+
+The fixed cost is the language detection pass: `language = en` saves about 0.07 s per
+request. A 0.75 s `poll_ms` with a 2 s bound leaves the endpoint roughly six times the
+observed latency per poll.
+
+Not verified: a live hold through the installed plugin, herdr and a microphone — the
+row was verified with a fake herdr, a fake engine and a fake clock only; other
+servers, models and hardware were not tried.
+
+## Taking the live preview out of a Claude Code box
+
+Run on 2026-12-27 and 2026-12-28 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide. "Busy" means 40 busy processes on 24 cores. The scripts typed into a real input box through `herdr pane` and read it back; nothing was submitted.
+
+Why a long preview stayed half erased: herdr queues every key of `pane send-keys` by itself, the queue holds 1024 entries, and the call stops at the first key that does not fit without saying how many went in.
+
+| Backspaces | Sent as | Calls refused |
+|---|---|---|
+| 2700 | one `send-keys` | 8 of 15 idle, 12 of 15 busy |
+| 6000 | one `send-keys` | 10 of 10 |
+| up to 3000 | `send-text` with up to 256 U+007F in a call | 0 of 15 busy; a call is one entry, taken whole or refused whole |
+
+One U+007F removes one grapheme: checked with a family emoji, a flag, a combining accent, a skin tone, Cyrillic and Devanagari.
+
+What the box shows, and when:
+
+| Question | Answer |
+|---|---|
+| from the last of 3000 backspaces to an empty box | 0.7 to 1.0 s idle, 1.3 to 3.8 s busy |
+| from a marker typed behind the preview to the box showing it | at most 0.11 s, busy too; spaces and line breaks ahead of it show |
+| one erase of exactly what stood ahead of that marker | the text ahead whole and nothing else left, 15 of 15 |
+| a long text in one call | 700 characters stay readable, 850 are folded into `[Pasted text]`; 3000 folded 16 of 16 |
+| 3000 characters in pieces, sent right behind pending backspaces | folded 31 of 32 |
+| the same, each piece sent once the box ends with the one before | folded 0 of 32 |
+
+`herdr pane read --source recent --lines 80` makes herdr scroll an idle agent's full-screen view up and down when the screen has fewer lines, visibly, in 384 to 594 ms. `--source detection` reads the bottom screen in 4 to 16 ms and scrolls nothing.
+
+The finished build, through the real daemon functions and that box: 20 of 20 previews of 3000 graphemes erased beside 40 busy processes with the text ahead whole, where the old build left 18 of 20 half erased; 10 of 10 final texts of 3000 characters readable and whole. Whole dictations through the daemon, with a pipe as the microphone and a scripted recognition server, passed the same checks. A final text behind a preview of 100 characters comes 0.26 to 0.54 s later than before, because the box is read in between.
+
+The live preview without ellipses was measured on ten real recordings against a local `whisper-server`, as the words of the final transcript found in the last preview: 1748 of 1977 with the old rule, 1866 with the new one. 42 of the missing words are one stretch of one recording that the server answered with a single word twice in a row. The recordings are private and are not in the repository.
+
+Not verified: a pane narrower than 174 columns, an agent other than Claude Code, macOS and Windows.
+
+## The space ahead of a dictation in a Claude Code box
+
+Run on 2026-12-28 and 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in the same kind of isolated pane, 174 columns wide with 170 for the text. Whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
+
+What a marker behind the text shows, which decides the space:
+
+| In the box | The read with the marker |
+|---|---|
+| nothing, with the grey hint showing | the marker alone |
+| `NOTE` and a space | `NOTE ·`; without the marker the space does not show |
+| a line of words, full to its last column | the last word moves down together with the marker |
+| one word as long as the line, with nothing, a space or a line break behind it | the marker alone on the next line, the same in all three cases |
+
+A line of 170 columns is filled by 170 `é`, 85 `中` or 85 `😀`; `…`, `—` and curly quotes take one column.
+
+| Input | Result |
+|---|---|
+| 74 endings of the text in front without a preview, 47 with one | the space stands or is left out by the rule in all of them |
+| 30 dictations in a row, 1 to 40 words, holds and `dictate` in turn | one space between any two, 30 of 30 |
+| a preview of 520 words behind a full line, then `cancel` | the text in front exactly as it was |
+| from the end of `dictate` to the text in the box, 20 runs each | median 0.285 s, before the change 0.284 s |
+| a key sent while the marker of a take without a preview was awaited, 7 tries | the marker stayed 3 times, with the key and the text behind it |
+
+Not verified: an agent other than Claude Code, macOS and Windows.
+
+## No erase in a hidden box, and one call for an update
+
+Run on 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide; whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
+
+`ctrl+o` (the transcript view) replaces the input box, so a read of the box finds none; closing it brings the box back with its text. `ctrl+r` (the search) and the model picker do the same, measured the same day and version. With the transcript view open at the end of a recording, the old program sent its backspaces and final text into that view: the box kept the preview (`NOTE fix0 the1 header2 so3 agents4 check5`), the text was nowhere, and the journal said `delivering` and nothing else. The new program waited 5 seconds for the box and sent nothing: the box still held the preview, and 5.6 seconds after the end press the journal held `preview not erased: pane=w2:p1; the pane shows no input box; the preview was left in place — clear the box by hand if it is still there` and `delivery failed: pane=w2:p1 reason=the live preview could not be erased`. A `cancel` after the box was back left `NOTE`. With the box hidden after `NOTE fix0 the1 header2` was shown, `cancel` sent nothing, journaled `preview not erased` for the waited box, and kept the preview tracked; a second `cancel` with the box back left `NOTE`. With nothing typed, the box was hidden after `NOTE fix0` and brought back before `say 2 2`: the next words gave `NOTE fix0 the1 header2 so3`, and the final text was `NOTE fix0 the1 header2 so3`.
+
+A combined call, one `herdr pane send-text`:
+
+| Input | Box |
+|---|---|
+| 1, 4, 40, 200 and 250 backspaces followed by `more`, `a whole new sentence, and then some.` or `it’s “ok” žž 漢` (up to 36 new characters, ASCII and other text) | exactly the new text, 75 of 75 |
+| 256 backspaces and 790 new characters | text, 3 of 3 |
+| 256 backspaces and 810 new characters | `[Pasted text]`, 3 of 3 |
+| 790 new characters alone | text, 3 of 3 |
+| 810 new characters alone | `[Pasted text]`, 3 of 3 |
+
+Backspaces do not count towards the length from which Claude Code folds a call: 256 of them with 790 new characters arrived as text and with 810 as `[Pasted text]`, 3 of 3 each, as 790 and 810 alone do.
+
+Not verified: an agent other than Claude Code, macOS and Windows.

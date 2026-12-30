@@ -4,7 +4,8 @@
 //! `spike/context.sh:42-45` without a live herdr. `read` runs a program (never
 //! `herdr` itself, in a test) and filters its output the same way the
 //! prototype does: trim trailing whitespace per line, drop lines with no
-//! letter or digit, keep the last `PANE_LINES` lines.
+//! letter or digit, keep the last `PANE_LINES` lines. `read_screen` returns the
+//! screen alone, unfiltered, for the reader of the input box.
 
 use std::fmt;
 use std::process::Command;
@@ -85,7 +86,38 @@ pub fn read_within(
     binary: &str,
     bound: Duration,
 ) -> Result<String, PaneError> {
-    let arguments = &argv(pane, lines)[1..];
+    let text = run(&argv(pane, lines)[1..], binary, bound)?;
+    let filtered: Vec<&str> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| line.chars().any(char::is_alphanumeric))
+        .collect();
+    let start = filtered.len().saturating_sub(lines);
+    Ok(filtered[start..].join("\n"))
+}
+
+/// The bottom screen of `pane`, every line as herdr printed it, because the
+/// lines that frame an input box hold no letter.
+///
+/// The preview reads it several times a second, so it must not ask for
+/// `recent` lines: for more of them than the screen holds, herdr scrolls an
+/// idle agent's screen up and down again in front of the person. `detection`
+/// is the source herdr recognizes an agent's state by: it scrolls nothing and
+/// stays at the bottom when the person has scrolled up.
+pub fn read_screen(pane: &str, binary: &str, bound: Duration) -> Result<String, PaneError> {
+    let arguments = [
+        "pane",
+        "read",
+        pane,
+        "--source",
+        "detection",
+        "--format",
+        "text",
+    ];
+    run(&arguments.map(String::from), binary, bound)
+}
+
+fn run(arguments: &[String], binary: &str, bound: Duration) -> Result<String, PaneError> {
     let mut command = Command::new(binary);
     command.args(arguments);
     let output = match outward::run(&mut command, bound) {
@@ -112,14 +144,7 @@ pub fn read_within(
             code,
         });
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let filtered: Vec<&str> = text
-        .lines()
-        .map(|line| line.trim_end())
-        .filter(|line| line.chars().any(|c| c.is_alphanumeric()))
-        .collect();
-    let start = filtered.len().saturating_sub(lines);
-    Ok(filtered[start..].join("\n"))
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

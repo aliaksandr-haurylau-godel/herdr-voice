@@ -22,6 +22,21 @@ pub trait Engine: Send + Sync {
     fn transcribe(&self, audio: &Path, bias: &str) -> Result<String, EngineError>;
 }
 
+/// An engine that can transcribe a WAV file already in memory, which is what
+/// the live preview posts: the tail of a recording that is still open has no
+/// file to point at. Only the `http` engine offers it; a take with another
+/// engine runs without a preview and exactly as it did before preview existed.
+pub(crate) trait SamplesEngine: Send + Sync {
+    /// `wav` is a complete 16-bit mono WAV file. `bound` limits this one
+    /// request.
+    fn transcribe_wav(
+        &self,
+        wav: &[u8],
+        bias: &str,
+        bound: std::time::Duration,
+    ) -> Result<String, EngineError>;
+}
+
 #[derive(Debug)]
 pub enum EngineError {
     /// A name that is none of the three.
@@ -81,6 +96,21 @@ impl fmt::Display for EngineError {
 }
 
 impl std::error::Error for EngineError {}
+
+impl EngineError {
+    /// Whether this failure is a request running out of its own bound. A
+    /// preview raises its next bound only for this failure, never for a
+    /// refused connection or a bad status.
+    pub(crate) fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            EngineError::Http(http::HttpError::Failed {
+                cause: crate::http_failure::Cause::TimedOut { .. },
+                ..
+            })
+        )
+    }
+}
 
 /// Whether a command's argument list asks this plugin for a model. One that does
 /// not brings its own, and demanding ours would refuse a working setup.
@@ -218,6 +248,39 @@ pub fn resolve_with(
     }
 }
 
+/// The engine the live preview posts to, resolved once at daemon start from
+/// `[stt]`. `Ok(None)` when preview is off; `Err` when it is on and the
+/// configured engine cannot transcribe from memory, naming what to change.
+pub(crate) fn preview_engine(
+    stt: &Stt,
+    enabled: bool,
+) -> Result<Option<std::sync::Arc<dyn SamplesEngine>>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    if stt.engine != "http" {
+        return Err(format!(
+            "[preview] enabled needs [stt] engine = \"http\", and [stt] engine is {:?}; the \
+             take runs without a preview. Set [stt] engine to \"http\", or set [preview] \
+             enabled = false",
+            stt.engine
+        ));
+    }
+    if stt.url.is_empty() {
+        return Err(
+            "[stt] engine is \"http\" but [stt] url is empty, so the preview has nothing to \
+             post to. Set [stt] url, or set [preview] enabled = false"
+                .to_string(),
+        );
+    }
+    Ok(Some(std::sync::Arc::new(http::HttpEngine::new(
+        stt.url.clone(),
+        stt.token.clone(),
+        stt.http_model.clone(),
+        stt.language.clone(),
+    ))))
+}
+
 #[cfg(test)]
 pub mod tests_support {
     use super::{Engine, EngineError};
@@ -280,6 +343,150 @@ pub mod tests_support {
                 Ok(text) => Ok(text.clone()),
                 Err(why) => Err(EngineError::Unknown(why.clone())),
             }
+        }
+    }
+
+    /// One preview request as a fake saw it: how many 16 kHz samples the WAV
+    /// carried, the prompt (the committed text), and the bound the poller
+    /// handed the request.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) struct PreviewCall {
+        pub samples: usize,
+        pub prompt: String,
+        pub bound: std::time::Duration,
+    }
+
+    /// The number of 16-bit samples in the WAV `audio::wav::encode` writes:
+    /// the `data` chunk size at bytes 40..44, halved.
+    fn wav_data_samples(wav: &[u8]) -> usize {
+        match wav.get(40..44) {
+            Some(bytes) => {
+                let data = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                usize::try_from(data / 2).unwrap_or(0)
+            }
+            None => 0,
+        }
+    }
+
+    /// A samples engine for the preview tests: records every call's audio
+    /// length and prompt, and answers from a script in order, repeating the
+    /// last answer once the script is spent.
+    pub(crate) struct ScriptedSamples {
+        script: Vec<Result<String, String>>,
+        next: std::sync::atomic::AtomicUsize,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<PreviewCall>>>,
+    }
+
+    impl ScriptedSamples {
+        pub(crate) fn new(
+            script: &[Result<&str, &str>],
+        ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<PreviewCall>>>) {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let script = script
+                .iter()
+                .map(|answer| {
+                    answer
+                        .as_ref()
+                        .map(|text| (*text).to_string())
+                        .map_err(|why| (*why).to_string())
+                })
+                .collect();
+            (
+                Self {
+                    script,
+                    next: std::sync::atomic::AtomicUsize::new(0),
+                    calls: std::sync::Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl super::SamplesEngine for ScriptedSamples {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: std::time::Duration,
+        ) -> Result<String, EngineError> {
+            let samples = wav_data_samples(wav);
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(PreviewCall {
+                    samples,
+                    prompt: bias.to_string(),
+                    bound,
+                });
+            }
+            let at = self
+                .next
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                .min(self.script.len().saturating_sub(1));
+            match self.script.get(at) {
+                Some(Ok(text)) => Ok(text.clone()),
+                Some(Err(why)) => Err(EngineError::Unknown(why.clone())),
+                None => Ok(String::new()),
+            }
+        }
+    }
+
+    /// A samples engine that stops inside the request until a gate is opened,
+    /// so a test can act while a request is in flight.
+    pub(crate) struct BlockingSamples {
+        pub gate: std::sync::Arc<crate::gate::Gate>,
+        pub text: String,
+        calls: std::sync::Arc<std::sync::Mutex<Vec<PreviewCall>>>,
+    }
+
+    impl BlockingSamples {
+        pub(crate) fn new(
+            gate: std::sync::Arc<crate::gate::Gate>,
+            text: &str,
+        ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<PreviewCall>>>) {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    gate,
+                    text: text.to_string(),
+                    calls: std::sync::Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    impl super::SamplesEngine for BlockingSamples {
+        fn transcribe_wav(
+            &self,
+            wav: &[u8],
+            bias: &str,
+            bound: std::time::Duration,
+        ) -> Result<String, EngineError> {
+            if let Ok(mut calls) = self.calls.lock() {
+                calls.push(PreviewCall {
+                    samples: wav_data_samples(wav),
+                    prompt: bias.to_string(),
+                    bound,
+                });
+            }
+            self.gate.enter();
+            Ok(self.text.clone())
+        }
+    }
+
+    /// An engine that records the bytes of the audio file it was asked to
+    /// transcribe, so a test can compare what recognition saw.
+    pub(crate) struct CapturingAudio {
+        pub text: String,
+        pub audio: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Engine for CapturingAudio {
+        fn transcribe(&self, audio: &Path, _bias: &str) -> Result<String, EngineError> {
+            let bytes = std::fs::read(audio).unwrap_or_default();
+            if let Ok(mut seen) = self.audio.lock() {
+                seen.push(bytes);
+            }
+            Ok(self.text.clone())
         }
     }
 }
@@ -489,6 +696,67 @@ mod tests {
             "{audio}".to_string()
         ]));
         assert!(resolve(&stt("command", &["prog", "{audio}"]), &nowhere()).is_ok());
+    }
+
+    #[test]
+    fn only_a_timeout_counts_as_a_preview_timeout() {
+        let failed = |cause| {
+            EngineError::Http(http::HttpError::Failed {
+                url: "http://h/v1".to_string(),
+                cause,
+            })
+        };
+        assert!(failed(crate::http_failure::Cause::TimedOut {
+            bound: std::time::Duration::from_secs(2),
+        })
+        .timed_out());
+        for cause in [
+            crate::http_failure::Cause::ConnectionRefused,
+            crate::http_failure::Cause::Answered {
+                status: 503,
+                explanation: "busy".to_string(),
+            },
+            crate::http_failure::Cause::Other {
+                detail: "dns error".to_string(),
+            },
+        ] {
+            assert!(!failed(cause).timed_out());
+        }
+        assert!(!EngineError::Http(http::HttpError::Unreadable {
+            url: "http://h/v1".to_string(),
+            detail: "no text".to_string(),
+        })
+        .timed_out());
+        assert!(!EngineError::Unknown("timeout".to_string()).timed_out());
+    }
+
+    #[test]
+    fn preview_resolves_only_for_http_and_only_when_switched_on() {
+        let mut http = stt("http", &[]);
+        http.url = "http://127.0.0.1:1234/v1/audio/transcriptions".to_string();
+        assert!(
+            matches!(preview_engine(&http, false), Ok(None)),
+            "off asks for nothing, whatever the engine"
+        );
+        assert!(
+            preview_engine(&http, true).is_ok_and(|engine| engine.is_some()),
+            "the http engine can transcribe from memory"
+        );
+        for name in ["command", "candle", "vosk"] {
+            let config = stt(name, &["prog", "{audio}"]);
+            let why = preview_engine(&config, true)
+                .err()
+                .unwrap_or_else(|| panic!("{name} must not resolve a preview engine"));
+            assert!(why.contains("[preview] enabled"), "{name}: {why}");
+            assert!(why.contains("[stt] engine"), "{name}: {why}");
+            assert!(why.contains("\"http\""), "{name}: {why}");
+            assert!(why.contains("enabled = false"), "{name}: {why}");
+        }
+        let why = preview_engine(&stt("http", &[]), true)
+            .err()
+            .unwrap_or_else(|| panic!("an empty url must not resolve"));
+        assert!(why.contains("[stt] url"), "{why}");
+        assert!(why.contains("enabled = false"), "{why}");
     }
 
     #[cfg(unix)]

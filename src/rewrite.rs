@@ -8,6 +8,7 @@
 //! engine (out of scope; see `tasks/36/AC_36.md`, "Resolved during S1's
 //! gate"). See `tasks/36/DESIGN_36.md`, sections 1 and 5.
 
+pub(crate) mod case;
 pub mod command;
 pub mod http;
 pub mod skip;
@@ -79,8 +80,8 @@ pub fn resolve(rewrite: &crate::config::Rewrite) -> Resolution {
         "off" => Resolution::Off,
         "agent" => Resolution::Unavailable(
             "[rewrite] engine = \"agent\" is not invoked by this build; the transcript is \
-             delivered unrewritten. Set [rewrite] engine to \"http\" or \"command\" for a \
-             working engine, or \"off\" to silence this."
+             delivered without the engine's rewrite. Set [rewrite] engine to \"http\" or \
+             \"command\" for a working engine, or \"off\" to silence this."
                 .to_string(),
         ),
         "http" if rewrite.url.is_empty() => Resolution::Unavailable(

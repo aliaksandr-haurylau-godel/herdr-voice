@@ -411,15 +411,15 @@ pub fn rewrite_finding(rewrite: &config::Rewrite) -> Finding {
             let detail = match candidates.iter().find(|name| on_path(name)) {
                 Some(found) => format!(
                     "{found:?} is on PATH, but this build does not yet invoke the agent \
-                     engine for rewrite; transcripts are delivered unrewritten. Set \
-                     [rewrite] engine to \"http\" or \"command\" for a working engine, or \
-                     \"off\" to silence this."
+                     engine for rewrite; transcripts are delivered without the engine's \
+                     rewrite. Set [rewrite] engine to \"http\" or \"command\" for a \
+                     working engine, or \"off\" to silence this."
                 ),
                 None => format!(
                     "none of {candidates:?} is on PATH, and this build does not yet invoke \
                      the agent engine for rewrite either way; transcripts are delivered \
-                     unrewritten. Set [rewrite] engine to \"http\" or \"command\" for a \
-                     working engine, or \"off\" to silence this."
+                     without the engine's rewrite. Set [rewrite] engine to \"http\" or \
+                     \"command\" for a working engine, or \"off\" to silence this."
                 ),
             };
             Finding {
