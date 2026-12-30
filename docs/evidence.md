@@ -3237,3 +3237,23 @@ The finished build, through the real daemon functions and that box: 20 of 20 pre
 The live preview without ellipses was measured on ten real recordings against a local `whisper-server`, as the words of the final transcript found in the last preview: 1748 of 1977 with the old rule, 1866 with the new one. 42 of the missing words are one stretch of one recording that the server answered with a single word twice in a row. The recordings are private and are not in the repository.
 
 Not verified: a pane narrower than 174 columns, an agent other than Claude Code, macOS and Windows.
+
+## No erase in a hidden box, and one call for an update
+
+Run on 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide; whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server. The measured boxes in this section come from the program with the space ahead of a dictation.
+
+`ctrl+o` (the transcript view) replaces the input box, so a read of the box finds none; closing it brings the box back with its text. `ctrl+r` (the search) and the model picker do the same, measured the same day and version. With the transcript view open at the end of a recording, the old program sent its backspaces and final text into that view: the box kept the preview (`NOTE fix0 the1 header2 so3 agents4 check5`), the text was nowhere, and the journal said `delivering` and nothing else. The new program waited 5 seconds for the box and sent nothing: the box still held the preview, and 5.6 seconds after the end press the journal held `preview not erased: pane=w2:p1; the pane shows no input box; the preview was left in place — clear the box by hand if it is still there` and `delivery failed: pane=w2:p1 reason=the live preview could not be erased`. A `cancel` after the box was back left `NOTE`. With the box hidden after `NOTE fix0 the1 header2` was shown, `cancel` sent nothing, journaled `preview not erased` for the waited box, and kept the preview tracked; a second `cancel` with the box back left `NOTE`. With nothing typed, the box was hidden after `NOTE fix0` and brought back before `say 2 2`: the next words gave `NOTE fix0 the1 header2 so3`, and the final text was `NOTE fix0 the1 header2 so3`.
+
+A combined call, one `herdr pane send-text`:
+
+| Input | Box |
+|---|---|
+| 1, 4, 40, 200 and 250 backspaces followed by `more`, `a whole new sentence, and then some.` or `it’s “ok” žž 漢` (up to 36 new characters, ASCII and other text) | exactly the new text, 75 of 75 |
+| 256 backspaces and 790 new characters | text, 3 of 3 |
+| 256 backspaces and 810 new characters | `[Pasted text]`, 3 of 3 |
+| 790 new characters alone | text, 3 of 3 |
+| 810 new characters alone | `[Pasted text]`, 3 of 3 |
+
+Backspaces do not count towards the length from which Claude Code folds a call: 256 of them with 790 new characters arrived as text and with 810 as `[Pasted text]`, 3 of 3 each, as 790 and 810 alone do.
+
+Not verified: an agent other than Claude Code, macOS and Windows.
