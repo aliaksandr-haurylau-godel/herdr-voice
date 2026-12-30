@@ -3238,9 +3238,34 @@ The live preview without ellipses was measured on ten real recordings against a 
 
 Not verified: a pane narrower than 174 columns, an agent other than Claude Code, macOS and Windows.
 
+## The space ahead of a dictation in a Claude Code box
+
+Run on 2026-12-28 and 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in the same kind of isolated pane, 174 columns wide with 170 for the text. Whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
+
+What a marker behind the text shows, which decides the space:
+
+| In the box | The read with the marker |
+|---|---|
+| nothing, with the grey hint showing | the marker alone |
+| `NOTE` and a space | `NOTE ·`; without the marker the space does not show |
+| a line of words, full to its last column | the last word moves down together with the marker |
+| one word as long as the line, with nothing, a space or a line break behind it | the marker alone on the next line, the same in all three cases |
+
+A line of 170 columns is filled by 170 `é`, 85 `中` or 85 `😀`; `…`, `—` and curly quotes take one column.
+
+| Input | Result |
+|---|---|
+| 74 endings of the text in front without a preview, 47 with one | the space stands or is left out by the rule in all of them |
+| 30 dictations in a row, 1 to 40 words, holds and `dictate` in turn | one space between any two, 30 of 30 |
+| a preview of 520 words behind a full line, then `cancel` | the text in front exactly as it was |
+| from the end of `dictate` to the text in the box, 20 runs each | median 0.285 s, before the change 0.284 s |
+| a key sent while the marker of a take without a preview was awaited, 7 tries | the marker stayed 3 times, with the key and the text behind it |
+
+Not verified: an agent other than Claude Code, macOS and Windows.
+
 ## No erase in a hidden box, and one call for an update
 
-Run on 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide; whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server. The measured boxes in this section come from the program with the space ahead of a dictation.
+Run on 2026-12-29 on Linux with herdr 0.9.5 and Claude Code 2.1.358, in an isolated herdr with a pane 174 columns wide; whole dictations went through the daemon, with a pipe as the microphone and a scripted recognition server.
 
 `ctrl+o` (the transcript view) replaces the input box, so a read of the box finds none; closing it brings the box back with its text. `ctrl+r` (the search) and the model picker do the same, measured the same day and version. With the transcript view open at the end of a recording, the old program sent its backspaces and final text into that view: the box kept the preview (`NOTE fix0 the1 header2 so3 agents4 check5`), the text was nowhere, and the journal said `delivering` and nothing else. The new program waited 5 seconds for the box and sent nothing: the box still held the preview, and 5.6 seconds after the end press the journal held `preview not erased: pane=w2:p1; the pane shows no input box; the preview was left in place — clear the box by hand if it is still there` and `delivery failed: pane=w2:p1 reason=the live preview could not be erased`. A `cancel` after the box was back left `NOTE`. With the box hidden after `NOTE fix0 the1 header2` was shown, `cancel` sent nothing, journaled `preview not erased` for the waited box, and kept the preview tracked; a second `cancel` with the box back left `NOTE`. With nothing typed, the box was hidden after `NOTE fix0` and brought back before `say 2 2`: the next words gave `NOTE fix0 the1 header2 so3`, and the final text was `NOTE fix0 the1 header2 so3`.
 
