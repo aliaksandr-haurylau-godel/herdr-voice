@@ -27,6 +27,7 @@ mod http_failure;
 mod indicator;
 mod outward;
 mod popup;
+mod preview;
 mod proto;
 mod ptt;
 mod record;

@@ -18,8 +18,8 @@ use crate::stt::catalogue;
 
 /// The sections in the order a person meets them. A test fails when the serialised
 /// defaults hold a section that is not here, and when this names one they lack.
-const ORDER: [&str; 8] = [
-    "audio", "stt", "rewrite", "ui", "delivery", "context", "ptt", "record",
+const ORDER: [&str; 9] = [
+    "audio", "stt", "rewrite", "ui", "delivery", "preview", "context", "ptt", "record",
 ];
 
 /// The keys that hold a secret. They are shown as set or not set and never changed
@@ -595,7 +595,7 @@ mod tests {
         let names: Vec<&str> = sections().iter().map(|x| x.name).collect();
         assert_eq!(
             names,
-            ["audio", "stt", "rewrite", "ui", "delivery", "context", "ptt", "record"]
+            ["audio", "stt", "rewrite", "ui", "delivery", "preview", "context", "ptt", "record"]
         );
         // The order names exactly the sections the type has: a section added to the
         // configuration fails here until it is placed.
@@ -750,7 +750,7 @@ mod tests {
         let mut world = FakeWorld::new("menu-invalid", "");
         let (code, said) = drive(&mut world, "99\n1\n99\n\n\n");
         assert_eq!(code, 0, "{said}");
-        assert!(said.contains("between 1 and 8"), "{said}");
+        assert!(said.contains("between 1 and 9"), "{said}");
         assert!(said.contains("between 1 and 2"), "{said}");
     }
 

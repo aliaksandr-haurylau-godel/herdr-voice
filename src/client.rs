@@ -37,7 +37,7 @@ pub const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// late message about that beats a prompt lie about a take that was working.
 pub fn timeout_for(command: &str) -> Duration {
     match command {
-        "dictate" => WORKING_TIMEOUT,
+        "dictate" | "cancel" => WORKING_TIMEOUT,
         "reload" => RELOAD_TIMEOUT,
         _ => REPLY_TIMEOUT,
     }
@@ -252,9 +252,13 @@ mod tests {
     }
 
     #[test]
-    fn the_command_that_waits_on_work_gets_the_long_bound() {
+    fn the_commands_that_wait_on_work_get_the_long_bound() {
         assert_eq!(timeout_for("dictate"), WORKING_TIMEOUT);
-        assert_eq!(timeout_for("cancel"), REPLY_TIMEOUT);
+        assert_eq!(
+            timeout_for("cancel"),
+            WORKING_TIMEOUT,
+            "cancel looks at the box and erases a preview"
+        );
     }
 
     #[test]

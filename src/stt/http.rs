@@ -1,7 +1,7 @@
 //! Transcribing by posting a take to a Whisper-compatible endpoint.
 //!
-//! Mirrors `src/rewrite/http.rs`'s shape: a dedicated `ureq::Agent` per engine
-//! instance, pooling disabled, a fixed timeout. Two differences the wire
+//! Mirrors `src/rewrite/http.rs`'s shape: a dedicated `ureq::Agent` per
+//! request, pooling disabled, a fixed timeout. Two differences the wire
 //! contract requires: the request body is `multipart/form-data`, not JSON,
 //! and the error says which of four causes failed (`src/http_failure.rs`;
 //! `tasks/16/DESIGN_16.md`, section 1).
@@ -25,10 +25,9 @@ pub struct HttpEngine {
     token: String,
     model: String,
     language: String,
-    /// The bound the agent below was built with, kept so a timeout's message can
-    /// name it. `new` passes `TIMEOUT`; a test passes a shorter one.
+    /// The bound `transcribe` gives the take's request. `new` passes
+    /// `TIMEOUT`; a test passes a shorter one.
     timeout: Duration,
-    agent: ureq::Agent,
 }
 
 impl HttpEngine {
@@ -43,21 +42,79 @@ impl HttpEngine {
         language: String,
         timeout: Duration,
     ) -> HttpEngine {
-        // A dedicated agent, not the crate's shared default one: with pooling
-        // disabled, this take's connection is never reused and never confused
-        // with a later one, the same reason `rewrite::http::HttpEngine` does
-        // this.
-        let agent = ureq::AgentBuilder::new()
-            .timeout(timeout)
-            .max_idle_connections_per_host(0)
-            .build();
         HttpEngine {
             url,
             token,
             model,
             language,
             timeout,
-            agent,
+        }
+    }
+
+    /// Posts one WAV, header and all, to the endpoint and reads `text` out of
+    /// the answer. `bound` limits this request; on a timeout the message names
+    /// it.
+    fn post(&self, wav: &[u8], bias: &str, bound: Duration) -> Result<String, EngineError> {
+        let body = build_body(wav, &self.model, &self.language, bias);
+
+        // A dedicated agent for this bound, pooling disabled, as rewrite::http
+        // does: ureq's 30-second connect timeout outranks `.timeout()`.
+        let agent = ureq::AgentBuilder::new()
+            .timeout(bound)
+            .timeout_connect(bound)
+            .max_idle_connections_per_host(0)
+            .build();
+        let mut request = agent.post(&self.url).set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={BOUNDARY}"),
+        );
+        if !self.token.is_empty() {
+            request = request.set("Authorization", &format!("Bearer {}", self.token));
+        }
+
+        let response = request.send_bytes(&body).map_err(|e| {
+            EngineError::Http(HttpError::Failed {
+                url: self.url.clone(),
+                cause: Cause::from_ureq(e, bound),
+            })
+        })?;
+
+        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
+        let mut text = String::new();
+        response
+            .into_reader()
+            .read_to_string(&mut text)
+            .map_err(|e| {
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) {
+                    // The headers arrived but the body ran out the request's
+                    // bound: a timeout like any other.
+                    EngineError::Http(HttpError::Failed {
+                        url: self.url.clone(),
+                        cause: Cause::TimedOut { bound },
+                    })
+                } else {
+                    EngineError::Http(HttpError::Unreadable {
+                        url: self.url.clone(),
+                        detail: e.to_string(),
+                    })
+                }
+            })?;
+        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+            EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("{e}; {}", body_note(&text)),
+            })
+        })?;
+
+        match parsed.get("text").and_then(|t| t.as_str()) {
+            Some(transcript) => Ok(transcript.to_string()),
+            None => Err(EngineError::Http(HttpError::Unreadable {
+                url: self.url.clone(),
+                detail: format!("no text string in the response body; {}", body_note(&text)),
+            })),
         }
     }
 }
@@ -66,7 +123,8 @@ impl HttpEngine {
 pub enum HttpError {
     /// The request failed; `cause` says how (`src/http_failure.rs`).
     Failed { url: String, cause: Cause },
-    /// A 2xx response whose body does not parse as the expected JSON shape.
+    /// A 2xx response whose body could not be read or does not parse as the
+    /// expected JSON shape.
     Unreadable { url: String, detail: String },
     /// The take's own audio file could not be read, so no request was made.
     AudioUnreadable { path: String, detail: String },
@@ -137,49 +195,18 @@ impl Engine for HttpEngine {
                 detail: e.to_string(),
             })
         })?;
+        self.post(&audio_bytes, bias, self.timeout)
+    }
+}
 
-        let body = build_body(&audio_bytes, &self.model, &self.language, bias);
-
-        let mut request = self.agent.post(&self.url).set(
-            "Content-Type",
-            &format!("multipart/form-data; boundary={BOUNDARY}"),
-        );
-        if !self.token.is_empty() {
-            request = request.set("Authorization", &format!("Bearer {}", self.token));
-        }
-
-        let response = request.send_bytes(&body).map_err(|e| {
-            EngineError::Http(HttpError::Failed {
-                url: self.url.clone(),
-                cause: Cause::from_ureq(e, self.timeout),
-            })
-        })?;
-
-        // Unbounded, as `into_json` was: `into_string` would stop at 10 MB.
-        let mut text = String::new();
-        response
-            .into_reader()
-            .read_to_string(&mut text)
-            .map_err(|e| {
-                EngineError::Http(HttpError::Unreadable {
-                    url: self.url.clone(),
-                    detail: e.to_string(),
-                })
-            })?;
-        let parsed: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-            EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("{e}; {}", body_note(&text)),
-            })
-        })?;
-
-        match parsed.get("text").and_then(|t| t.as_str()) {
-            Some(transcript) => Ok(transcript.to_string()),
-            None => Err(EngineError::Http(HttpError::Unreadable {
-                url: self.url.clone(),
-                detail: format!("no text string in the response body; {}", body_note(&text)),
-            })),
-        }
+impl super::SamplesEngine for HttpEngine {
+    fn transcribe_wav(
+        &self,
+        wav: &[u8],
+        bias: &str,
+        bound: Duration,
+    ) -> Result<String, EngineError> {
+        self.post(wav, bias, bound)
     }
 }
 
@@ -187,7 +214,7 @@ impl Engine for HttpEngine {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     /// Accepts exactly one connection, reads the whole request (headers and,
     /// per `Content-Length`, the body), writes back a fixed HTTP response,
@@ -225,41 +252,47 @@ mod tests {
         let url = format!("http://{addr}/v1/audio/transcriptions");
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept");
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-                    break pos + 4;
-                }
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break buf.len();
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            };
-            let headers = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().to_string())
-                })
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0);
-            while buf.len() < header_end + content_length {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            let request = String::from_utf8_lossy(&buf).to_string();
+            let request = String::from_utf8_lossy(&read_request(&mut stream)).to_string();
             let _ = stream.write_all(response.as_bytes());
             let _ = stream.flush();
             request
         });
         (url, handle)
+    }
+
+    /// Reads one whole HTTP request off `stream`: headers and, per
+    /// `Content-Length`, the body.
+    fn read_request(stream: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break buf.len();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end.min(buf.len())]).to_string();
+        let content_length: usize = headers
+            .lines()
+            .find_map(|line| {
+                line.to_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().to_string())
+            })
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + content_length {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        buf
     }
 
     fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -691,11 +724,45 @@ mod tests {
             "auto".to_string(),
         );
         assert_eq!(engine.timeout, TIMEOUT);
+        assert_eq!(TIMEOUT, Duration::from_secs(30));
         let message = Cause::TimedOut {
             bound: engine.timeout,
         }
         .describe("http://h/v1");
         assert!(message.contains("within 30 seconds"), "got {message}");
+    }
+
+    #[test]
+    fn samples_in_memory_are_posted_as_the_file_field_with_the_prompt() {
+        let (url, handle) = respond_once(r#"{"text":"partial text"}"#);
+        let engine = HttpEngine::new(
+            url,
+            String::new(),
+            "whisper-1".to_string(),
+            "en".to_string(),
+        );
+        let wav = b"RIFF-in-memory-wav-bytes";
+        let text = super::super::SamplesEngine::transcribe_wav(
+            &engine,
+            wav,
+            "committed text",
+            Duration::from_secs(2),
+        )
+        .expect("text");
+        assert_eq!(text, "partial text");
+        let request = handle.join().expect("server thread");
+        assert!(
+            request.contains("RIFF-in-memory-wav-bytes"),
+            "the in-memory WAV is the file field: {request}"
+        );
+        assert!(
+            request.contains("name=\"prompt\"\r\n\r\ncommitted text\r\n"),
+            "the prompt field carries the committed text: {request}"
+        );
+        assert!(
+            request.contains("name=\"language\"\r\n\r\nen\r\n"),
+            "the configured language is sent: {request}"
+        );
     }
 
     #[test]
@@ -891,6 +958,110 @@ mod tests {
         );
         let message = error.to_string();
         assert!(!message.ends_with("could not read: "), "got {message}");
+        handle.join().expect("server thread");
+    }
+
+    /// Accepts one connection, reads the request, writes `200 OK` headers and
+    /// the first byte of the JSON body at once, then waits `stall` before
+    /// sending the rest: a server that sends its headers in time and stalls
+    /// while the body is read.
+    fn headers_then_stall(stall: Duration) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let url = format!("http://{addr}/v1/audio/transcriptions");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_request(&mut stream);
+            let body = r#"{"text":"late"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{{",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(stall);
+            let _ = stream.write_all(&body.as_bytes()[1..]);
+            let _ = stream.flush();
+        });
+        (url, handle)
+    }
+
+    /// Check 8: a response whose headers arrive at once but whose body stalls
+    /// past the bound is a timeout naming the bound, so a preview raises its
+    /// next bound and tells the failure as a timeout.
+    #[test]
+    fn a_timeout_while_the_body_is_read_is_a_timeout_naming_the_bound() {
+        let (url, handle) = headers_then_stall(Duration::from_millis(600));
+        let bound = Duration::from_millis(200);
+        let engine = HttpEngine::with_timeout(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+            Duration::from_millis(800),
+        );
+        let error = super::super::SamplesEngine::transcribe_wav(
+            &engine,
+            b"RIFF-in-memory-wav-bytes",
+            "",
+            bound,
+        )
+        .expect_err("must time out");
+        assert!(
+            matches!(
+                &error,
+                EngineError::Http(HttpError::Failed {
+                    cause: Cause::TimedOut { bound: failed_bound },
+                    ..
+                }) if *failed_bound == bound
+            ),
+            "got {error:?}"
+        );
+        assert!(error.timed_out(), "a body timeout counts as a timeout");
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 200 milliseconds"),
+            "got {message}"
+        );
+        handle.join().expect("server thread");
+    }
+
+    /// A preview request is bounded by the bound handed in with it, not by
+    /// the engine's own timeout, and a timeout's message names that bound.
+    #[test]
+    fn a_preview_request_uses_the_bound_its_caller_hands_it() {
+        let (url, handle) = never_answers();
+        let engine = HttpEngine::with_timeout(
+            url.clone(),
+            String::new(),
+            String::new(),
+            "auto".to_string(),
+            Duration::from_millis(800),
+        );
+        let started = std::time::Instant::now();
+        let error = super::super::SamplesEngine::transcribe_wav(
+            &engine,
+            b"RIFF-in-memory-wav-bytes",
+            "",
+            Duration::from_millis(200),
+        )
+        .expect_err("must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        let message = error.to_string();
+        assert!(message.contains(&url), "got {message}");
+        assert!(
+            message.contains("did not reply within 200 milliseconds"),
+            "got {message}"
+        );
+        assert!(
+            !message.contains("800 milliseconds"),
+            "the engine's own bound must not be named: {message}"
+        );
         handle.join().expect("server thread");
     }
 }
