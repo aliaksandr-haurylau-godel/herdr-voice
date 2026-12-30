@@ -989,7 +989,7 @@ impl PreviewSession {
         if !self.live.load(Ordering::SeqCst) {
             let at = self.deliverer.pane();
             if pane.has_text() {
-                match pane.erase(false, false) {
+                match pane.erase(false, false, false) {
                     Erased::Clear => {}
                     Erased::Changed => self.journal.write(&preview_left_in_place_line(at)),
                     Erased::NoBox(why) => {
@@ -1010,17 +1010,22 @@ impl PreviewSession {
         }
     }
 
-    /// Erases the preview and forgets it unless some of it may be left. One of
-    /// the running take (`live`) goes by its count when the pane shows no box,
-    /// but not after the person changed it.
+    /// Erases the preview and forgets it unless some of it may be left. A
+    /// preview that no look or read has seen yet goes by its count when the
+    /// pane shows no box; a seen live preview waits for one to show.
     fn erase(&self, pane: &mut HeldPane<'_>, live: bool, checked: bool) -> Erased {
-        let ended = match pane.erase(live, checked) {
-            Erased::NoBox(_) if live && self.stopped.load(Ordering::SeqCst) => Erased::Changed,
-            Erased::NoBox(_) if live => match pane.erase_counted() {
-                Ok(()) => Erased::Clear,
-                Err(why) => Erased::Failed(why.to_string()),
-            },
-            ended => ended,
+        let stopped = self.stopped.load(Ordering::SeqCst);
+        let ended = if live && !stopped && pane.is_seen() {
+            pane.erase(live, checked, true)
+        } else {
+            match pane.erase(live, checked, false) {
+                Erased::NoBox(_) if live && stopped => Erased::Changed,
+                Erased::NoBox(_) if live && !pane.is_seen() => match pane.erase_counted() {
+                    Ok(()) => Erased::Clear,
+                    Err(why) => Erased::Failed(why.to_string()),
+                },
+                ended => ended,
+            }
         };
         if matches!(ended, Erased::Clear | Erased::Changed) {
             pane.forget();
@@ -1044,7 +1049,8 @@ impl PreviewSession {
             }
             Erased::NoBox(why) => {
                 self.journal.write(&preview_not_erased_line(at, &why));
-                None
+                // A seen live preview found no box: the text must not be typed.
+                live.then_some(FinalFailure::CouldNotErase)
             }
             Erased::Failed(_) => Some(FinalFailure::CouldNotErase),
         }
@@ -8877,7 +8883,7 @@ mod tests {
             calls,
             vec![
                 herdr_call(&["pane", "send-text", "w1:p1", "spawn worker tas"]),
-                erased("w1:p1", 3),
+                herdr_call(&["pane", "send-text", "w1:p1", "\u{7f}\u{7f}\u{7f}tasks in"]),
                 erased("w1:p1", 16),
             ],
             "no final text is typed behind a preview that is still there"
